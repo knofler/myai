@@ -15,6 +15,13 @@ Wrap up the current work session and persist all context.
 - List anything started but not finished.
 - Note any decisions made or direction changes.
 
+> **AI_RULES §22 (HARD RULE): brain first.** In a **public** or
+> **guarded-org** repo, do NOT write `AI/state/STATE.md` or the handoff file at all: write
+> the session to the brain (`brain_commit`, then `handoff_write` / `memory_store` via the gateway).
+> `scripts/handoff_append.sh` does this for you (it writes the brain and skips the repo file in
+> those repos). The local `AI/` files are only an offline fallback there, and only if git-ignored.
+> Steps 2–3 below apply as written to the framework repo and private repos.
+
 ### 2. Update state/STATE.md
 
 - Open `AI/state/STATE.md`.

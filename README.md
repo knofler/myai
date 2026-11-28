@@ -176,7 +176,7 @@ user-edited `CLAUDE.md`).
 
 **Verify a kernel-only repo is healthy:**
 ```bash
-myai root/scripts/lint_myai_init.sh /path/to/your/repo   # exit 0 = GREEN
+"$(myai root)/scripts/lint_myai_init.sh" /path/to/your/repo   # exit 0 = GREEN
 ./scripts/health_check.sh /path/to/your/repo             # kernel-only repo → all checks pass
 ```
 
@@ -419,7 +419,7 @@ myai restore <arc>   # restore a backup archive                    → scripts/m
 |------|------|
 | `/` | Status home — gateway health, counts, recent activity |
 | `/agents` | Browse all 64 agents |
-| `/skills` | Browse all 137 skills with trigger search |
+| `/skills` | Browse all 138 skills with trigger search |
 | `/hooks` | Registered hooks + event bindings |
 | `/rules` | Governance rules (AI_RULES, routing, design) |
 | `/repos` | your managed repos — health grid by workspace |
@@ -606,6 +606,7 @@ MCP (Model Context Protocol) servers extend Claude Code — and any MCP-capable 
 | **Dropbox** | `https://mcp.dropbox.com/mcp` (remote) | Read, search, create files in Dropbox — OAuth auto-handled | `list`, `search`, `read`, `create` |
 | **GitHub** | `@modelcontextprotocol/server-github` | Repo, issue, PR, branch, release management against the repo's `origin` remote. Needs `GITHUB_PERSONAL_ACCESS_TOKEN` env (one-time: `export GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token)`) | `create_issue`, `create_pull_request`, `list_commits`, `search_repositories`, +20 more |
 | **Vercel** | `https://mcp.vercel.com` (remote) | Deployment status, env vars, log streaming — OAuth-scoped per Vercel account, sees all your projects | `list_deployments`, `get_deployment`, `list_env_vars`, `read_logs`, +more |
+| **Cairn** | `cairn-mcp` (installed binary, Cairn releases) | Your encrypted local file store (`~/Cairn`): store a file, find it by name or by the text inside, get the exact bytes back. Install `cairn` + `cairn-mcp` on your PATH and run `cairn init` first | `file_put`, `file_get`, `file_find`, `file_where`, `file_recent` |
 
 > **Back-compat note:** the myai server's `.mcp.json` key was renamed from `ai-framework` to `myai` (task-887c7fcb, 2026-07-24) to match the repo/package/CLI name. Existing installs pick up the new key on next `myai init`/`myai mcp sync` or a fresh `.mcp.json` propagation; if Claude Code shows the server as disconnected after pulling this change, restart Claude Code so it re-reads `.mcp.json`. Tool calls are unaffected — only the connection label changed, not `brain_*`/other tool names.
 
@@ -646,7 +647,7 @@ Full details and setup instructions: `plan/MCP_SERVERS.md`
 
 ```
 templates/mcp.json          ← Base config (myai, Context7) → all repos
-templates/mcp-optional.json ← shadcn, Playwright, Dropbox, GitHub, Vercel → merged when named in ~/.myai/mcp-optional.conf
+templates/mcp-optional.json ← shadcn, Playwright, Dropbox, GitHub, Vercel, Cairn → merged when named in ~/.myai/mcp-optional.conf
 templates/mcp-web.json      ← Chrome DevTools overlay → merged if Next.js/Vercel detected
 templates/mcp-docker.json   ← Docker overlay → merged if docker-compose.yml detected
 ```
@@ -960,7 +961,7 @@ Also available: `make preview` (set up the test→preview pipeline for a specifi
 
 > **Zero config. Zero boilerplate. Just describe what you want to build.**
 >
-> The myAI Blueprint gives you the full engineering stack — 64 AI agents, 137 skills, CI/CD, database, error monitoring, design system — all pre-wired and ready. You don't pick agents, you don't configure tools, you don't set up pipelines. You just talk about your app.
+> The myAI Blueprint gives you the full engineering stack — 64 AI agents, 138 skills, CI/CD, database, error monitoring, design system — all pre-wired and ready. You don't pick agents, you don't configure tools, you don't set up pipelines. You just talk about your app.
 
 ### The 4 Steps
 
@@ -993,7 +994,7 @@ You don't need to know any of this — it just works. But here's what the bluepr
 
 | Layer | What you get | You configure |
 |-------|-------------|---------------|
-| **AI Brain** | 64 specialist agents, 137 skills, MCP servers, hooks, SONA pattern memory | Nothing — auto-routed by your prompt |
+| **AI Brain** | 64 specialist agents, 138 skills, MCP servers, hooks, SONA pattern memory | Nothing — auto-routed by your prompt |
 | **App Stack** | Next.js 15 (App Router) + TypeScript strict + Tailwind v4 + shadcn/ui | Nothing — ready to build on |
 | **Database** | MongoDB in Docker (local) + Atlas-ready for prod | Just swap `MONGODB_URI` for production |
 | **AI Integration** | `@anthropic-ai/sdk` with prompt caching, sample AI feature | Nothing — imported and ready |
@@ -1207,7 +1208,7 @@ When you run `./scripts/init_ai.sh [project]`, everything gets copied automatica
 │   │   ├── agents/ → ../agents/   ← Symlink, Claude Code auto-discovers
 │   │   └── skills/ → ../skills/   ← Symlink, Claude Code auto-discovers
 │   ├── agents/                     ← 64 agent definitions
-│   ├── skills/                     ← 137 skill playbooks
+│   ├── skills/                     ← 138 skill playbooks
 │   ├── documentation/              ← AI_RULES, routing, guides
 │   ├── state/                      ← STATE.md, AI_AGENT_HANDOFF.md
 │   └── logs/                       ← claude_log.md, gemini.md, copilot.md
@@ -1609,7 +1610,7 @@ JSON-RPC 2.0 over HTTP. This is the endpoint other LLMs (Claude Code in any repo
 - `tools/call` — invoke a tool (params: `{name, arguments}`)
 - `ping` — keepalive
 
-**191 MCP tools** (representative subset below — see [`runtime/src/mcp/tools.ts`](runtime/src/mcp/tools.ts) for the full set incl. `memory_reindex`, `schedules_*` incl. `schedules_seed`, `budgets_*`, `agents_invoke`, `skills_invoke`, `morning_sweep`, `evening_sweep`, `dispatch_cycle`, `fleet_overview`, `standing_agents_status`, `notifications_*`, `health_alerts_*`):
+**200 MCP tools** (representative subset below — see [`runtime/src/mcp/tools.ts`](runtime/src/mcp/tools.ts) for the full set incl. `memory_reindex`, `schedules_*` incl. `schedules_seed`, `budgets_*`, `agents_invoke`, `skills_invoke`, `morning_sweep`, `evening_sweep`, `dispatch_cycle`, `fleet_overview`, `standing_agents_status`, `notifications_*`, `health_alerts_*`):
 
 | Category | Tool | Purpose |
 |----------|------|---------|
@@ -1628,7 +1629,7 @@ JSON-RPC 2.0 over HTTP. This is the endpoint other LLMs (Claude Code in any repo
 | Repos | `repos_status` | Git branch, uncommitted count, ahead/behind, file mtimes |
 | Repos | `repos_priority` | Ranked by open tasks + stale handoff + missing AI |
 | Inventory | `agents_list` | All 64 agents (filter by category) |
-| Inventory | `skills_list` | All 137 skills (filter by agent) |
+| Inventory | `skills_list` | All 138 skills (filter by agent) |
 
 **Quick try:**
 ```bash
@@ -1979,8 +1980,8 @@ Every block ends with a `… N more — run "more <type>" to see all` hint.
 |---------|--------|
 | `ai tools` | Show 5 of each category |
 | `more agents` | Dump all 64 agents grouped by category |
-| `more skills` | Dump all 137 skills |
-| `more mcp tools` or `more mcp` | Dump all 191 MCP tools with full input schemas |
+| `more skills` | Dump all 138 skills |
+| `more mcp tools` or `more mcp` | Dump all 200 MCP tools with full input schemas |
 | `more routes` | Dump all HTTP + WS + MCP + dashboard routes (same as the Gateway Routes section above) |
 | `ai tools help` or `help ai tools` | Print this usage block |
 
@@ -2222,7 +2223,7 @@ See the AgentFlow repo's docs (`docs/AI_PROVIDERS.md`) for complete provider set
 │   ├── agents/ → ../agents/        # Symlink — Claude Code auto-discovers agents
 │   └── skills/ → ../skills/        # Symlink — Claude Code auto-discovers skills
 ├── agents/                         # 64 agent definitions (all tools)
-├── skills/                         # 137 skill playbooks (skills/*/SKILL.md)
+├── skills/                         # 138 skill playbooks (skills/*/SKILL.md)
 ├── state/
 │   ├── STATE.md                    # Current progress & blockers
 │   └── AI_AGENT_HANDOFF.md         # Instructions for the next agent

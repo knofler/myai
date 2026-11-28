@@ -30,6 +30,7 @@ interface Prefs {
 }
 
 const EVENT_LABELS: Array<{ key: string; label: string; hint: string }> = [
+  { key: 'operator', label: 'Needs you', hint: 'a question waiting on you, a release done or failed, a lane stuck, a merge for you — these reach your phone even with a tab open' },
   { key: 'task', label: 'Task activity', hint: 'queue tasks created / updated' },
   { key: 'plan', label: 'Plan updates', hint: 'mythos plan day advanced / completed' },
   { key: 'runner', label: 'Runner lifecycle', hint: 'CLI runner leases fired / released' },
@@ -117,7 +118,7 @@ export function NotificationPreferences() {
   if (loadError) {
     return (
       <Card title="Notification settings">
-        <p className="p-4 text-xs text-[rgb(var(--text-muted))]">Preferences unavailable — gateway unreachable.</p>
+        <p className="p-4 text-xs text-[rgb(var(--text-muted))]">Couldn’t load your notification settings right now. Try again in a moment.</p>
       </Card>
     );
   }
@@ -215,7 +216,9 @@ export function NotificationPreferences() {
                   ? pushOnDevice ? 'This device is enrolled for push.' : 'This device is not enrolled for push.'
                   : support === 'insecure-context'
                     ? 'Push needs HTTPS or localhost — unavailable on this origin.'
-                    : 'This browser does not support web push.'}
+                    : support === 'ios-install-first'
+                      ? 'On iPhone: Share → Add to Home Screen, then open myAI from there to turn push on.'
+                      : 'This browser does not support web push.'}
               </p>
               <button
                 type="button"

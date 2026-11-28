@@ -54,7 +54,7 @@
     "express": "^4.21.0",
     "glob": "^11.0.0",
     "gray-matter": "^4.0.3",
-    "mongoose": "^8.9.0",
+    "mongoose": "^8.24.11",
     "pino": "^9.6.0",
     "pino-pretty": "^13.0.0",
     "uuid": "^11.1.0",

@@ -31,6 +31,10 @@
 # session — a busy one already sees new mail through its mail-live hook — and
 # never into the session running this. 0 delivered | 1 not reachable | 3 busy
 # (reachable, but mid-turn or at a prompt — the caller may defer, see tell.sh).
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 _session_ping_lane() {
   local label="$1" msg="$2" screen trc
   if ! command -v lanes_resolve >/dev/null 2>&1; then
@@ -162,8 +166,8 @@ session_ping_deferred() {
   case "$every" in ''|*[!0-9]*) every=15 ;; esac
   [ "$every" -ge 1 ] || every=1
   case "$max" in ''|*[!0-9]*) max=600 ;; esac
-  log="${MYAI_HOME:-$HOME/.myai}/logs/deferred-ping.log"
-  lock="${MYAI_HOME:-$HOME/.myai}/locks/deferred-ping-$(printf '%s' "$label" | tr -c 'A-Za-z0-9_-' '_').lock"
+  log="$(myai_state_home)/logs/deferred-ping.log"
+  lock="$(myai_state_home)/locks/deferred-ping-$(printf '%s' "$label" | tr -c 'A-Za-z0-9_-' '_').lock"
   mkdir -p "$(dirname "$log")" "$(dirname "$lock")" 2>/dev/null || true
   if ! mkdir "$lock" 2>/dev/null; then
     holder="$(cat "$lock/pid" 2>/dev/null || true)"

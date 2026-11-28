@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
+  <!-- extracted from bgb-app-icons-agy.html#icon-bgb-a by templates/pwa/extract-icon.py -->
+  <defs><linearGradient id="g-bgb" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#3a332c"/>
+      <stop offset="100%" stop-color="#181512"/>
+    </linearGradient>
+<linearGradient id="ios-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fffaf2" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#fffaf2" stop-opacity="0.0"/>
+      <stop offset="100%" stop-color="#140c06" stop-opacity="0.22"/>
+    </linearGradient></defs>
+<rect width="180" height="180" fill="url(#g-bgb)"/>
+      <rect width="180" height="180" fill="url(#ios-sheen)"/>
+      <!-- Isometric Unfolding Box whose 3 faces & lifted lid read as both a 3D Box and a bold 'B' -->
+      <!-- Left solid vertical wall of the box (forms the spine of the B) -->
+      <path d="M40 44 L84 66 L84 146 L40 124 Z" fill="#fff8ee"/>
+      <!-- Upper lifted lid (tilted open, creating top loop of B with negative space slit) -->
+      <path d="M48 34 L94 16 L138 38 L92 56 Z" fill="#fff8ee"/>
+      <!-- Right upper box wing -->
+      <path d="M92 64 L138 44 L138 82 L92 100 Z" fill="#e6dccf"/>
+      <!-- Right lower box base (shifted out to create the double-box B step) -->
+      <path d="M92 108 L144 86 L144 126 L92 148 Z" fill="#fff8ee"/>
+</svg>

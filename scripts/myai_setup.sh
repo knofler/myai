@@ -42,6 +42,10 @@
 #
 # Tests: scripts/tests/test_myai_setup.sh
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -53,7 +57,7 @@ for _arg in "$@"; do
   if [ "$_arg" = "--machine" ]; then
     _rest=()
     for _a in "$@"; do [ "$_a" = "--machine" ] || _rest+=("$_a"); done
-    exec bash "$HERE/myai_setup_machine.sh" "${_rest[@]}"
+    exec bash "$HERE/myai_setup_machine.sh" ${_rest[@]+"${_rest[@]}"}
   fi
 done
 
@@ -332,7 +336,7 @@ _setup_docker_gate() {
 _setup_swarm_master() {
   local sms="$HERE/swarm_master_set.sh"
   [ -f "$sms" ] || return 0
-  export SWARM_DIR="${SWARM_DIR:-${MYAI_HOME:-$HOME/.myai}/swarm}"
+  export SWARM_DIR="${SWARM_DIR:-$(myai_state_home)/swarm}"
   bash "$sms" show >/dev/null 2>&1 && return 0
   if [ "$assume_yes" != 1 ] && _myai_interactive; then
     echo ""

@@ -8,11 +8,21 @@
 #   iterm_open_tab <dir> <cmd> [wait_sec] → opens a tab in current window,
 #                                    runs `cd <dir> && <cmd>`, verifies contents
 #                                    before returning 0 with tty on stdout.
+#                                    ITERM_TAB_LIKE="<prefix>" (optional): open it
+#                                    BESIDE the operator's own tabs instead — in
+#                                    the window holding a session whose name
+#                                    starts with <prefix> (e.g. "OFFICE - "),
+#                                    with that session's profile (default profile
+#                                    when that one cannot be used).
 #   iterm_write_tab <tty> <text> [delay_sec] → types text (newline NO), waits,
 #                                    submits with a separate empty write text,
 #                                    re-reads the tab and retries the Enter once.
 #   iterm_text_stuck <text> <screen> → 0 when text still sits in the input box.
 #   iterm_focus_tab <tty>          → selects and activates the tab and window.
+#   iterm_split_pane <tty> <dir> <cmd> [name] → splits that session vertically
+#                                    (new pane on the RIGHT), runs cd+cmd, names
+#                                    it, prints the new pane's tty.
+#   iterm_name_session <tty> <name> → sets that session's name (pane/tab title).
 #
 # Exit codes:
 #   0 = success
@@ -78,14 +88,52 @@ iterm_read_tab() { # <tty> [lines] → text on screen, trailing blank lines trim
 _ITERM_AS_OPEN='on run argv
   set theDir to item 1 of argv
   set theCmd to item 2 of argv
+  set theLike to ""
+  if (count of argv) > 2 then set theLike to item 3 of argv
+  set theProfile to ""
+  if (count of argv) > 3 then set theProfile to item 4 of argv
   tell application "iTerm2"
     activate
-    if (count of windows) = 0 then
-      set newWin to (create window with default profile)
+    -- Beside the operator own per-repo tabs (same window, same profile) when
+    -- a session named "<theLike>…" exists; never touches that session.
+    set likeWin to missing value
+    set likeProfile to ""
+    if theLike is not "" then
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            if likeWin is missing value and (name of s) starts with theLike then
+              set likeWin to w
+              set likeProfile to profile name of s
+            end if
+          end repeat
+        end repeat
+      end repeat
+    end if
+    if theProfile is not "" then set likeProfile to theProfile
+    if likeWin is not missing value then
+      tell likeWin
+        try
+          set newTab to (create tab with profile likeProfile)
+        on error
+          set newTab to (create tab with default profile)
+        end try
+        set newSes to current session of newTab
+      end tell
+    else if (count of windows) = 0 then
+      try
+        set newWin to (create window with profile theProfile)
+      on error
+        set newWin to (create window with default profile)
+      end try
       set newSes to current session of newWin
     else
       tell current window
-        set newTab to (create tab with default profile)
+        try
+          set newTab to (create tab with profile theProfile)
+        on error
+          set newTab to (create tab with default profile)
+        end try
         set newSes to current session of newTab
       end tell
     end if
@@ -108,7 +156,7 @@ iterm_open_tab() { # <dir> <cmd> [wait_sec] → prints tty on stdout, verifies c
     return 3
   }
 
-  tty="$(_iterm_osascript "$dir" "$cmd" <<<"$_ITERM_AS_OPEN")" || {
+  tty="$(_iterm_osascript "$dir" "$cmd" "${ITERM_TAB_LIKE:-}" "${ITERM_TAB_PROFILE:-}" <<<"$_ITERM_AS_OPEN")" || {
     echo "iterm_tab: failed to execute AppleScript to create tab" >&2
     return 3
   }
@@ -292,6 +340,104 @@ iterm_focus_tab() { # <tty> → 0 ok, 3 unscriptable/down, 4 tty not found
   _iterm_running || return 3
 
   out="$(_iterm_osascript "$tty" <<<"$_ITERM_AS_FOCUS")" || return 3
+  case "$out" in
+    __MYAI_OK__) return 0 ;;
+    __MYAI_NO_SESSION__) return 4 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ── pane splitter & namer (the AI doorway pair, mail-f622de20) ────────────────
+# iterm_split_pane <tty> <dir> <cmd> [name] → splits the session on <tty>
+# VERTICALLY (new pane on its RIGHT; iTerm's AppleScript has no "split left"),
+# with that session's own profile (default profile when that fails), types
+# `cd <dir>` then <cmd>, names the new session [name], prints its tty.
+# rc 0 ok · 3 iTerm down/unscriptable · 4 no session on <tty> · 1 other.
+_ITERM_AS_SPLIT='on run argv
+  set theTty to item 1 of argv
+  set theDir to item 2 of argv
+  set theCmd to item 3 of argv
+  set theName to item 4 of argv
+  set shortTty to theTty
+  if shortTty starts with "/dev/" then
+    set shortTty to text 6 thru -1 of shortTty
+  end if
+  set longTty to theTty
+  if longTty does not start with "/dev/" then
+    set longTty to "/dev/" & longTty
+  end if
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if (tty of s) is longTty or (tty of s) is shortTty then
+            tell s
+              try
+                set newSes to (split vertically with profile (profile name of s))
+              on error
+                set newSes to (split vertically with default profile)
+              end try
+            end tell
+            tell newSes
+              if theName is not "" then set name to theName
+              if theDir is not "" then write text ("cd " & quoted form of theDir)
+              if theCmd is not "" then write text theCmd
+              return tty
+            end tell
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "__MYAI_NO_SESSION__"
+end run'
+
+iterm_split_pane() {
+  local tty="${1:-}" out
+  [ -n "$tty" ] || return 1
+  _iterm_running || return 3
+  out="$(_iterm_osascript "$tty" "${2:-}" "${3:-}" "${4:-}" <<<"$_ITERM_AS_SPLIT")" || return 3
+  case "$out" in
+    __MYAI_NO_SESSION__) return 4 ;;
+    /dev/*) printf '%s\n' "$out" ;;
+    ttys*) printf '/dev/%s\n' "$out" ;;
+    *) return 1 ;;
+  esac
+}
+
+# iterm_name_session <tty> <name> → sets the session's name (the pane title, and
+# the tab title while it is the active pane). rc 0 · 3 · 4 as above.
+_ITERM_AS_NAME='on run argv
+  set theTty to item 1 of argv
+  set theName to item 2 of argv
+  set shortTty to theTty
+  if shortTty starts with "/dev/" then
+    set shortTty to text 6 thru -1 of shortTty
+  end if
+  set longTty to theTty
+  if longTty does not start with "/dev/" then
+    set longTty to "/dev/" & longTty
+  end if
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if (tty of s) is longTty or (tty of s) is shortTty then
+            tell s to set name to theName
+            return "__MYAI_OK__"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "__MYAI_NO_SESSION__"
+end run'
+
+iterm_name_session() {
+  local tty="${1:-}" out
+  [ -n "$tty" ] || return 1
+  _iterm_running || return 3
+  out="$(_iterm_osascript "$tty" "${2:-}" <<<"$_ITERM_AS_NAME")" || return 3
   case "$out" in
     __MYAI_OK__) return 0 ;;
     __MYAI_NO_SESSION__) return 4 ;;

@@ -42,6 +42,10 @@
 # QWEN_LOG (~/.myai/logs/qwen_lane.log) · LAUNCH_AGENTS_DIR · CLAUDE_QWEN_DIR.
 # bash 3.2-safe. Tests: scripts/tests/test_qwen_lane.sh
 set -uo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -57,11 +61,11 @@ qwen_main_checkout() {
   echo "$REPO_ROOT"
 }
 export QWEN_REPO_ROOT="${QWEN_REPO_ROOT:-$(qwen_main_checkout)}"
-QWEN_STATE="${QWEN_STATE:-${MYAI_HOME:-$HOME/.myai}/qwen-lane}"
+QWEN_STATE="${QWEN_STATE:-$(myai_state_home)/qwen-lane}"
 export QWEN_STATE_DIR="${QWEN_STATE_DIR:-$QWEN_STATE/replied}"
 LOCK="$QWEN_STATE/lock"
 export QWEN_STATE_FILE="${QWEN_STATE_FILE:-$QWEN_STATE/state.json}"
-QWEN_LOG="${QWEN_LOG:-${MYAI_HOME:-$HOME/.myai}/logs/qwen_lane.log}"
+QWEN_LOG="${QWEN_LOG:-$(myai_state_home)/logs/qwen_lane.log}"
 AGENT_LABEL="com.myai.qwen-lane"
 AGENT_PLIST="${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}/$AGENT_LABEL.plist"
 QWEN_CLAUDE_DIR="${CLAUDE_QWEN_DIR:-$HOME/.claude-qwen}"

@@ -45,7 +45,11 @@ const PLACEHOLDER_MARK = '_Not compiled yet';
 
 export function brainDir(env = process.env) {
   if (env.MYAI_BRAIN_DIR) return env.MYAI_BRAIN_DIR;
-  const home = env.MYAI_HOME || join(env.HOME || homedir(), '.myai');
+  // Same guard as scripts/lib/myai_home.sh: a MYAI_HOME that is a framework
+  // checkout (the old portable-compose meaning) is not the state dir.
+  let home = env.MYAI_HOME || '';
+  if (home && existsSync(join(home, 'scripts', 'lib', 'brain.sh')) && existsSync(join(home, 'runtime'))) home = '';
+  home = home || join(env.HOME || homedir(), '.myai');
   try {
     const p = readFileSync(join(home, 'brain.path'), 'utf8').split('\n')[0].trim();
     if (p) return p;
@@ -341,6 +345,144 @@ function callTool(name, args, ctx) {
   }
 }
 
+// ── live upgrade to the gateway (P0 2026-11-27, mail-7ef9aaf9) ────────────────
+// A session spawned while the gateway was down used to stay brain-only for its
+// whole life. With MYAI_GATEWAY_REPROBE=1 (set by mcp_myai_stdio.sh in auto
+// mode) this server re-probes the gateway's /health every
+// MYAI_GATEWAY_REPROBE_MS (default 30 s); once it answers, tools/list and
+// tools/call are proxied to the gateway's streamable-HTTP /mcp (full tool set)
+// and the client is told via notifications/tools/list_changed. A network
+// failure on a proxied call drops back to offline (and says so the same way).
+
+/** One JSON-RPC response out of a streamable-HTTP body: plain JSON, or SSE `data:` lines. */
+export function parseRpcBody(text, contentType = '', id) {
+  const candidates = [];
+  if (/text\/event-stream/i.test(contentType) || /^\s*(event|data):/m.test(text)) {
+    for (const line of String(text).split(/\r?\n/)) {
+      const m = line.match(/^data:\s?(.*)$/);
+      if (!m || !m[1].trim()) continue;
+      try { candidates.push(JSON.parse(m[1])); } catch { /* keep scanning */ }
+    }
+  } else {
+    try { candidates.push(JSON.parse(text)); } catch { /* none */ }
+  }
+  const flat = candidates.flatMap((c) => (Array.isArray(c) ? c : [c]));
+  return flat.find((c) => c && c.id === id && ('result' in c || 'error' in c))
+    ?? flat.find((c) => c && ('result' in c || 'error' in c));
+}
+
+export function createUpstream({ url, token, repo, fetchImpl = globalThis.fetch, callTimeoutMs = 120_000 }) {
+  let sessionId = null;
+  let nextId = 1;
+  const post = async (msg, timeoutMs = 10_000) => {
+    const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    if (token) headers['x-gateway-local-token'] = token;
+    if (repo) headers['x-myai-repo'] = repo;
+    if (sessionId) headers['mcp-session-id'] = sessionId;
+    const res = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(msg), signal: AbortSignal.timeout(timeoutMs) });
+    const sid = res.headers.get('mcp-session-id');
+    if (sid) sessionId = sid;
+    const text = await res.text();
+    if (msg.id === undefined) return undefined; // notification: 202, no body
+    if (!res.ok) throw Object.assign(new Error(`gateway HTTP ${res.status}`), { status: res.status });
+    const out = parseRpcBody(text, res.headers.get('content-type') || '', msg.id);
+    if (!out) throw Object.assign(new Error('gateway sent no JSON-RPC response'), { status: 502 });
+    return out;
+  };
+  const rpc = (method, params, timeoutMs) => post({ jsonrpc: '2.0', id: nextId++, method, params }, timeoutMs);
+  const up = {
+    tools: null,
+    async connect() {
+      sessionId = null;
+      const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'myai-local-bridge', version: VERSION } });
+      if (init.error) throw new Error(`gateway initialize: ${init.error.message}`);
+      await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      const tools = [];
+      let cursor;
+      for (let page = 0; page < 20; page++) {
+        const r = await rpc('tools/list', cursor ? { cursor } : {});
+        if (r.error) throw new Error(`gateway tools/list: ${r.error.message}`);
+        tools.push(...(r.result?.tools || []));
+        cursor = r.result?.nextCursor;
+        if (!cursor) break;
+      }
+      if (!tools.length) throw new Error('gateway listed no tools');
+      up.tools = tools;
+      return tools;
+    },
+    /** → the gateway's JSON-RPC response for tools/call; re-initializes once on an expired session. */
+    async call(name, args) {
+      try {
+        return await rpc('tools/call', { name, arguments: args }, callTimeoutMs);
+      } catch (err) {
+        if (err.status !== 400 && err.status !== 404) throw err;
+        await up.connect();
+        return rpc('tools/call', { name, arguments: args }, callTimeoutMs);
+      }
+    },
+  };
+  return up;
+}
+
+async function gatewayHealthy(url, fetchImpl = globalThis.fetch) {
+  try {
+    const res = await fetchImpl(`${url.replace(/\/mcp\/?$/, '')}/health`, { signal: AbortSignal.timeout(2000) });
+    await res.text().catch(() => '');
+    return res.status === 200;
+  } catch { return false; }
+}
+
+/**
+ * Start the re-probe loop on ctx: ctx.upstream is set while the gateway is
+ * serving; send(obj) writes one JSON-RPC message to the client.
+ */
+export function startReprobe(ctx, send, { url, token, repo, intervalMs = 30_000, fetchImpl = globalThis.fetch, log = (m) => process.stderr.write(`${m}\n`) } = {}) {
+  let busy = false;
+  const tick = async () => {
+    if (busy || ctx.upstream) return;
+    busy = true;
+    try {
+      if (!(await gatewayHealthy(url, fetchImpl))) return;
+      const up = createUpstream({ url, token, repo, fetchImpl });
+      const tools = await up.connect();
+      ctx.upstream = up;
+      log(`myai: gateway at ${url} is back — serving the full tool set (${tools.length} tools)`);
+      if (ctx.initialized) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    } catch (err) {
+      log(`myai: gateway answered /health but the MCP handshake failed (${err.message}) — still offline, retrying`);
+    } finally { busy = false; }
+  };
+  const timer = setInterval(tick, intervalMs);
+  timer.unref?.();
+  ctx.dropUpstream = (why) => {
+    if (!ctx.upstream) return;
+    ctx.upstream = null;
+    log(`myai: lost the gateway (${why}) — back to offline mode (brain + recall), re-probing`);
+    send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+  };
+  return { tick, stop: () => clearInterval(timer) };
+}
+
+/** handle(), but tools/list + tools/call go to the gateway while ctx.upstream is live. */
+export async function dispatch(msg, ctx) {
+  const { id, method, params = {} } = msg || {};
+  if (method === 'notifications/initialized' || method === 'initialize') ctx.initialized = true;
+  const up = ctx.upstream;
+  if (up && id !== undefined && id !== null) {
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: up.tools } };
+    if (method === 'tools/call') {
+      try {
+        const r = await up.call(params.name, params.arguments || {});
+        return { jsonrpc: '2.0', id, ...(r.error ? { error: r.error } : { result: r.result }) };
+      } catch (err) {
+        if (err.status === undefined) ctx.dropUpstream?.(err.message); // network: the gateway went away
+        else return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }], isError: true } };
+      }
+    }
+  }
+  return handle(msg, ctx);
+}
+
 // ── JSON-RPC over stdio ───────────────────────────────────────────────────────
 
 export function handle(msg, ctx) {
@@ -351,7 +493,7 @@ export function handle(msg, ctx) {
     case 'initialize':
       return ok({
         protocolVersion: params.protocolVersion || '2025-06-18',
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: 'myai-local', version: VERSION },
         instructions: boot(ctx.repo, ctx.env).bundle,
       });
@@ -386,16 +528,36 @@ function proof(ctx) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const ctx = { env: process.env, repo: repoHint() };
   if (process.argv.includes('--proof')) process.exit(proof(ctx));
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+  if (process.env.MYAI_GATEWAY_REPROBE === '1') {
+    const ms = Number(process.env.MYAI_GATEWAY_REPROBE_MS);
+    startReprobe(ctx, send, {
+      url: process.env.MYAI_GATEWAY_MCP_URL || `http://localhost:${process.env.MCP_PORT || 3100}/mcp`,
+      token: process.env.GATEWAY_LOCAL_TOKEN || '',
+      repo: ctx.repo,
+      intervalMs: ms > 0 ? ms : 30_000,
+    });
+  }
+  // Requests are answered in arrival order (one serial chain, as before the
+  // async proxy existed); the re-probe timer runs beside it, not in it.
+  // stdin closing waits for the chain to drain.
+  let chain = Promise.resolve();
   const rl = createInterface({ input: process.stdin });
   rl.on('line', (line) => {
     if (!line.trim()) return;
-    let msg;
-    try { msg = JSON.parse(line); } catch {
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
-      return;
-    }
-    const out = handle(msg, ctx);
-    if (out) process.stdout.write(JSON.stringify(out) + '\n');
+    chain = chain.then(async () => {
+      let msg;
+      try { msg = JSON.parse(line); } catch {
+        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+        return;
+      }
+      try {
+        const out = await dispatch(msg, ctx);
+        if (out) send(out);
+      } catch (err) {
+        if (msg && msg.id !== undefined && msg.id !== null) send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: err.message } });
+      }
+    });
   });
-  rl.on('close', () => process.exit(0));
+  rl.on('close', () => { chain.then(() => process.exit(0)); });
 }

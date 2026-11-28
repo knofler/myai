@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # agy_statusline.py — Antigravity's bottom status line, matching the Claude
 # sessions' (~/.claude-org-statusline.sh): repo first, lane, model, context,
-# myAI badge. agy pipes a JSON payload on stdin to a custom `statusLine`
+# myAI badge — ONE line that fits, like the Claude statusline: repo ⎇ branch,
+# myAI badge, swarm glyph first; lane, model, context, cost, title after, the
+# lowest-priority dropped first when the pane is narrow. The badge (cached
+# gateway /health probe + brain HEAD) and the layout (fit_line) are
+# org-statusline.sh's, loaded from next to this file so the two can't drift. agy pipes a JSON payload on stdin to a custom `statusLine`
 # command (see `agy changelog`: conversation_title, cost, ...); installed by
 # `scripts/agy_session.sh statusline` with stack_with_default so agy's own
 # line still renders underneath.
@@ -10,11 +14,25 @@
 # (string or {display_name|name|id} object) and the last payload is saved to
 # ~/.myai/agy-statusline-last.json for inspection. Never raises: a broken
 # status line must not break the session.
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
 import sys
-import time
+
+
+def _org_statusline():
+    """org-statusline.sh (python despite the name) as a module, or None."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "org-statusline.sh")
+        loader = importlib.machinery.SourceFileLoader("org_statusline", path)
+        spec = importlib.util.spec_from_loader("org_statusline", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
 
 
 def _name(v):
@@ -33,21 +51,71 @@ def _first(d, *keys):
     return None
 
 
+def _state_home():
+    h = os.environ.get("MYAI_HOME") or ""
+    if h and os.path.isfile(os.path.join(h, "scripts", "lib", "brain.sh")) \
+            and os.path.isdir(os.path.join(h, "runtime")):
+        h = ""
+    return h or os.path.expanduser("~/.myai")
+
+
+def _persist_quota(state_dir, data, host):
+    """Write normalized Gemini + 3P quota readings (gemini-5h, gemini-weekly,
+    3p-5h, 3p-weekly) to <state_dir>/agy-quota-live.json. Atomic, never raises."""
+    q = data.get("quota")
+    if not isinstance(q, dict):
+        return
+    pools = {}
+    for key in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+        w = q.get(key)
+        if not isinstance(w, dict):
+            continue
+        rem = w.get("remaining_fraction")
+        if not isinstance(rem, (int, float)):
+            continue
+        entry = {
+            "remaining_fraction": rem,
+            "used_pct": round(max(0.0, min(1.0, 1.0 - rem)) * 100.0, 1),
+        }
+        rt = w.get("reset_time")
+        if isinstance(rt, str) and rt and not rt.startswith("1970-01-01"):
+            entry["reset_time"] = rt
+        pools[key] = entry
+    if not pools:
+        return
+    try:
+        import time
+        os.makedirs(state_dir, exist_ok=True)
+        payload = {"host": host, "at": int(time.time()), "pools": pools}
+        dst = os.path.join(state_dir, "agy-quota-live.json")
+        tmp = os.path.join(state_dir, ".agy-quota-live.%d.tmp" % os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, dst)
+    except Exception:
+        pass
+
+
 def main():
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
     try:
         data = json.loads(raw) if raw.strip() else {}
     except Exception:
         data = {}
+    state_dir = _state_home()
     try:
-        p = os.path.expanduser("~/.myai/agy-statusline-last.json")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
+        os.makedirs(state_dir, exist_ok=True)
+        p = os.path.join(state_dir, "agy-statusline-last.json")
+        tmp = os.path.join(state_dir, ".agy-statusline-last.%d.tmp" % os.getpid())
+        with open(tmp, "w") as f:
             f.write(raw)
+        os.replace(tmp, p)
     except Exception:
         pass
     if not isinstance(data, dict):
         data = {}
+    host = (os.uname().nodename.split(".")[0] or "").lower()
+    _persist_quota(state_dir, data, host)
 
     cwd = _first(data, "workspace.current_dir", "workspace.project_dir", "cwd", "workspace_dir") or os.getcwd()
     if not isinstance(cwd, str):
@@ -70,35 +138,39 @@ def main():
 
     RESET, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
     BLUE, ORANGE, WHITE = "\033[38;5;39m", "\033[1;38;5;208m", "\033[1;38;5;255m"
-    sep = " " + DIM + "·" + RESET + " "
+    sep = DIM + "·" + RESET
+    org = _org_statusline()
 
-    out = BLUE + BOLD + "📁 " + repo + RESET
+    head = BLUE + BOLD + "📁 " + repo + RESET
     if branch:
-        out += " " + DIM + "⎇ " + branch + RESET
-    out += "  " + ORANGE + "● Antigravity›" + RESET
+        head += " " + DIM + "⎇ " + (org.clip(branch, 24) if org else branch) + RESET
     host = (os.uname().nodename.split(".")[0] or "").lower()
-    out += " " + DIM + (host + "/agy" if host else "agy") + RESET
+    segs = []                       # (text, drop rank — higher goes first, shortened form)
+    role = org.swarm_role("agy") if org is not None else ""
+    if role == "master":
+        segs.append((org.swarm_badge(role), None, ""))  # ⚑ MASTER first: unmissable
+    segs.append((head, None, ""))
+    if org is not None:
+        segs.append((org.badge_colored(*org.myai_badge()), None, ""))
+        if role == "worker":
+            segs.append((org.swarm_badge(role), 5, ""))
+    segs.append((ORANGE + "● Antigravity›" + RESET, 1, ""))
+    segs.append((DIM + (host + "/agy" if host else "agy") + RESET, 3, ""))
     if model:
-        out += sep + WHITE + str(model) + RESET
+        segs.append((sep + " " + WHITE + (org.short_model(str(model)) if org else str(model)) + RESET, 2, ""))
     if pct is not None:
         try:
-            out += sep + str(int(round(float(pct)))) + "%"
+            segs.append((sep + " " + str(int(round(float(pct)))) + "%", None, ""))
         except Exception:
             pass
     if isinstance(cost, (int, float)):
-        out += sep + DIM + "$%.2f" % cost + RESET
+        segs.append((sep + " " + DIM + "$%.2f" % cost + RESET, 4, ""))
     if isinstance(title, str) and title:
-        out += sep + DIM + (title[:40] + "…" if len(title) > 40 else title) + RESET
-    try:
-        bj = json.load(open(os.path.expanduser("~/.myai/statusline-badge.json")))
-        if time.time() - float(bj.get("ts") or 0) < 3 * 3600 and bj.get("sha"):
-            sc = bj.get("score")
-            sc_s = (" " + str(int(sc))) if isinstance(sc, (int, float)) else ""
-            out += sep + "\033[38;5;208m🧠 myAI " + str(bj["sha"])[:8] + sc_s + RESET
-        else:
-            out += " " + DIM + "· 🧠 myAI off" + RESET
-    except Exception:
-        out += " " + DIM + "· 🧠 myAI off" + RESET
+        segs.append((sep + " " + DIM + (title[:40] + "…" if len(title) > 40 else title) + RESET, 5, ""))
+    if org is not None:
+        out = org.fit_line(segs, org.term_cols())
+    else:
+        out = " ".join(t for t, _, _ in segs if t)
     sys.stdout.write(out)
 
 

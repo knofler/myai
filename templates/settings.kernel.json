@@ -85,6 +85,21 @@
           {
             "type": "command",
             "command": "PATH=\"$HOME/.local/bin:$PATH\"; _R=\"${MYAI_ROOT:-}\"; [ -z \"$_R\" ] && _R=\"$(myai root 2>/dev/null)\"; [ -z \"$_R\" ] && { for _c in \"$HOME/.local/lib/node_modules/ai-management\" /usr/local/lib/node_modules/ai-management /opt/homebrew/lib/node_modules/ai-management; do [ -d \"$_c\" ] && { _R=\"$_c\"; break; }; done; }; if [ -z \"$_R\" ]; then echo \"BLOCKED: myAI module unresolvable - safety hook (no-local-npm) cannot run. Reinstall: npm i -g ai-management  (checked \\$MYAI_ROOT, myai root, and the standard global prefixes)\"; exit 2; fi; exec bash \"$_R/hooks/pre-tool/05-no-local-npm.sh\""
+          },
+          {
+            "type": "command",
+            "command": "PATH=\"$HOME/.local/bin:$PATH\"; _R=\"${MYAI_ROOT:-}\"; [ -z \"$_R\" ] && _R=\"$(myai root 2>/dev/null)\"; [ -z \"$_R\" ] && { for _c in \"$HOME/.local/lib/node_modules/ai-management\" /usr/local/lib/node_modules/ai-management /opt/homebrew/lib/node_modules/ai-management; do [ -d \"$_c\" ] && { _R=\"$_c\"; break; }; done; }; if [ -z \"$_R\" ]; then echo \"BLOCKED: myAI module unresolvable - safety hook (ai-notes-guard) cannot run. Reinstall: npm i -g ai-management  (checked \\$MYAI_ROOT, myai root, and the standard global prefixes)\"; exit 2; fi; exec bash \"$_R/hooks/pre-tool/18-ai-notes-guard.sh\"",
+            "timeout": 15000
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*__(push_files|create_or_update_file)|mcp__docker__mcp-exec",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PATH=\"$HOME/.local/bin:$PATH\"; _R=\"${MYAI_ROOT:-}\"; [ -z \"$_R\" ] && _R=\"$(myai root 2>/dev/null)\"; [ -z \"$_R\" ] && { for _c in \"$HOME/.local/lib/node_modules/ai-management\" /usr/local/lib/node_modules/ai-management /opt/homebrew/lib/node_modules/ai-management; do [ -d \"$_c\" ] && { _R=\"$_c\"; break; }; done; }; if [ -z \"$_R\" ]; then echo \"BLOCKED: myAI module unresolvable - safety hook (ai-notes-guard) cannot run. Reinstall: npm i -g ai-management  (checked \\$MYAI_ROOT, myai root, and the standard global prefixes)\"; exit 2; fi; exec bash \"$_R/hooks/pre-tool/18-ai-notes-guard.sh\"",
+            "timeout": 15000
           }
         ]
       },

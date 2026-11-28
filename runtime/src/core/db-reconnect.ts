@@ -121,3 +121,154 @@ export async function startMongoReconnect(opts: MongoReconnectOptions): Promise<
     return true;
   }
 }
+
+// ── Connection watchdog: an ESTABLISHED connection that drops ──────────────
+//
+// The 2026-11-24 incidents (twice overnight): under local failover
+// the gateway lost myai-mongo across a Mac sleep/wake and the driver never
+// reconnected — every mail/lease call said "MongoDB not connected" and the
+// swarm-master badge lapsed until a manual `docker compose restart gateway`.
+// /readyz (the Docker healthcheck) did go unhealthy, but Docker does not
+// restart an unhealthy container, so nothing recovered on its own.
+//
+// The watchdog only acts on a connection that WAS established (a failed boot
+// connect is startMongoReconnect's job). After `graceMs` down it lets the
+// driver self-heal; past that it reopens the connection itself every tick;
+// past `giveUpMs` it calls onGiveUp (the gateway SIGTERMs itself, so the
+// `restart: unless-stopped` policy brings up a fresh process).
+
+export interface ConnectionWatchdogState {
+  downSince: string | null;
+  reopenAttempts: number;
+  lastReopenError: string | null;
+  lastRecoveredAt: string | null;
+  gaveUp: boolean;
+}
+
+export interface ConnectionWatchdogOptions {
+  isConnected: () => boolean;
+  /** True once a connection was established in this process. */
+  wasEstablished: () => boolean;
+  /** Close the dead pool and open a fresh one (reopenDB); throws on failure. */
+  reopen: () => Promise<void>;
+  /** Down past giveUpMs and every reopen failed: hand over to a restart. */
+  onGiveUp: (downForMs: number) => void;
+  log: Pick<pino.Logger, 'info' | 'warn' | 'error'>;
+  /** How long the driver gets to recover on its own (default 60s). */
+  graceMs?: number;
+  /** Down this long → onGiveUp (default 10 min). */
+  giveUpMs?: number;
+  /** Tick interval for start() (default 15s). */
+  intervalMs?: number;
+  now?: () => number;
+}
+
+export interface ConnectionWatchdog {
+  tick: () => Promise<void>;
+  start: () => void;
+  stop: () => void;
+  state: () => ConnectionWatchdogState;
+}
+
+const DEFAULT_WATCHDOG_GRACE_MS = 60_000;
+const DEFAULT_WATCHDOG_GIVE_UP_MS = 10 * 60_000;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
+
+let activeWatchdog: ConnectionWatchdog | null = null;
+
+/** Snapshot for /health/deep (null when no watchdog runs). */
+export function getConnectionWatchdogState(): ConnectionWatchdogState | null {
+  return activeWatchdog ? activeWatchdog.state() : null;
+}
+
+export function createConnectionWatchdog(opts: ConnectionWatchdogOptions): ConnectionWatchdog {
+  const grace = opts.graceMs ?? DEFAULT_WATCHDOG_GRACE_MS;
+  const giveUp = opts.giveUpMs ?? DEFAULT_WATCHDOG_GIVE_UP_MS;
+  const interval = opts.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+  const now = opts.now ?? Date.now;
+
+  let downSinceMs: number | null = null;
+  let reopening = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const st: ConnectionWatchdogState = {
+    downSince: null, reopenAttempts: 0, lastReopenError: null, lastRecoveredAt: null, gaveUp: false,
+  };
+
+  const tick = async (): Promise<void> => {
+    if (reopening || st.gaveUp) return;
+    if (opts.isConnected()) {
+      if (downSinceMs !== null) {
+        opts.log.info(
+          { downForMs: now() - downSinceMs, reopenAttempts: st.reopenAttempts },
+          'MongoDB connection watchdog: connection is back',
+        );
+        st.lastRecoveredAt = new Date(now()).toISOString();
+      }
+      downSinceMs = null;
+      st.downSince = null;
+      st.reopenAttempts = 0;
+      st.lastReopenError = null;
+      return;
+    }
+    if (!opts.wasEstablished()) return; // boot reconnect owns a never-connected DB
+    if (downSinceMs === null) {
+      downSinceMs = now();
+      st.downSince = new Date(downSinceMs).toISOString();
+      opts.log.warn('MongoDB connection watchdog: connection is down — giving the driver time to recover');
+      return;
+    }
+    const downFor = now() - downSinceMs;
+    if (downFor < grace) return;
+    if (downFor >= giveUp) {
+      st.gaveUp = true;
+      opts.log.error(
+        { downForMs: downFor, reopenAttempts: st.reopenAttempts, lastError: st.lastReopenError },
+        'MongoDB connection watchdog: still down after every reopen — restarting the gateway',
+      );
+      opts.onGiveUp(downFor);
+      return;
+    }
+    reopening = true;
+    st.reopenAttempts++;
+    try {
+      await opts.reopen();
+      opts.log.info({ attempt: st.reopenAttempts, downForMs: downFor }, 'MongoDB connection watchdog: reopened the connection');
+    } catch (err) {
+      st.lastReopenError = (err as Error).message;
+      opts.log.warn(
+        { attempt: st.reopenAttempts, downForMs: downFor, err: st.lastReopenError },
+        'MongoDB connection watchdog: reopen failed — will retry',
+      );
+    } finally {
+      reopening = false;
+    }
+  };
+
+  const wd: ConnectionWatchdog = {
+    tick,
+    start: () => {
+      if (timer) return;
+      timer = setInterval(() => { void tick(); }, interval);
+      timer.unref?.();
+    },
+    stop: () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+    },
+    state: () => ({ ...st }),
+  };
+  return wd;
+}
+
+/** Create + start the process-wide watchdog (gateway boot). */
+export function startConnectionWatchdog(opts: ConnectionWatchdogOptions): ConnectionWatchdog {
+  activeWatchdog?.stop();
+  activeWatchdog = createConnectionWatchdog(opts);
+  activeWatchdog.start();
+  return activeWatchdog;
+}
+
+/** Stop the process-wide watchdog (gateway shutdown). */
+export function stopConnectionWatchdog(): void {
+  activeWatchdog?.stop();
+}

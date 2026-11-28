@@ -24,12 +24,16 @@
 # Never fails a caller: no schedule / no run yet → installed:false / last:null,
 # not an error, exit 0.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 OUT="${MONGO_MIRROR_STATUS_OUT:-$REPO_ROOT/state/mongo-mirror-status.json}"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LAST_FILE="$MYAI_HOME/mongo-mirror.last"
 COUNTS_FILE="$MYAI_HOME/mongo-mirror-counts.json"
 

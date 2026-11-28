@@ -42,19 +42,35 @@ if [ -n "$INPUT" ] && printf '%s' "$INPUT" | jq -e . >/dev/null 2>&1; then
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-if [ -f "$ROOT/config/session-limits.json" ]; then
+if [ -d "$ROOT/state" ]; then
   AIDIR="$ROOT"
-elif [ -f "$ROOT/AI/config/session-limits.json" ]; then
+elif [ -d "$ROOT/AI/state" ]; then
   AIDIR="$ROOT/AI"
 else
   exit 0
 fi
-CONFIG="$AIDIR/config/session-limits.json"
-HANDOFF="$AIDIR/state/AI_AGENT_HANDOFF.md"
-LIB="$AIDIR/scripts/lib/autosave.sh"
+_HOOK_PKG="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$_HOOK_PKG/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 
+CONFIG=""
+if [ -f "$ROOT/config/session-limits.json" ]; then
+  CONFIG="$ROOT/config/session-limits.json"
+elif command -v fw_config >/dev/null 2>&1; then
+  CONFIG="$(fw_config session-limits.json 2>/dev/null || true)"
+fi
+HANDOFF="$AIDIR/state/AI_AGENT_HANDOFF.md"
+LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LIB="$(fw_lib autosave.sh 2>/dev/null || true)"
+elif [ -f "$_HOOK_PKG/scripts/lib/autosave.sh" ]; then
+  LIB="$_HOOK_PKG/scripts/lib/autosave.sh"
+fi
+
+[ -n "$CONFIG" ] && [ -f "$CONFIG" ] || exit 0
 [ -f "$HANDOFF" ] || exit 0
-[ -f "$LIB" ] || exit 0
+[ -n "$LIB" ] && [ -f "$LIB" ] || exit 0
 # shellcheck source=../../scripts/lib/autosave.sh
 . "$LIB"
 
@@ -63,10 +79,18 @@ LIB="$AIDIR/scripts/lib/autosave.sh"
 # write path in the framework and the dominant source of the recurring
 # Dropbox conflicted-copy pileup. See scripts/lib/local_state.sh.
 local_state_path() { printf '%s' "$1"; }  # fallback if lib below is missing
-LOCAL_STATE_LIB="$AIDIR/scripts/lib/local_state.sh"
-[ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
+LOCAL_STATE_LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LOCAL_STATE_LIB="$(fw_lib local_state.sh 2>/dev/null || true)"
+elif [ -f "$_HOOK_PKG/scripts/lib/local_state.sh" ]; then
+  LOCAL_STATE_LIB="$_HOOK_PKG/scripts/lib/local_state.sh"
+fi
+# shellcheck source=/dev/null
+[ -n "$LOCAL_STATE_LIB" ] && [ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
 METRICS="$(local_state_path "$AIDIR/state/.session-metrics")"
+[ -f "$METRICS" ] || { [ -f "$AIDIR/state/.session-metrics" ] && METRICS="$AIDIR/state/.session-metrics"; }
 STATE="$(local_state_path "$AIDIR/state/.autosave-metrics")"
+[ -f "$STATE" ] || { [ -f "$AIDIR/state/.autosave-metrics" ] && STATE="$AIDIR/state/.autosave-metrics"; }
 
 # Gate: autosave enforcement on?
 [ "$(jq -r '.autosave.enabled // false' "$CONFIG" 2>/dev/null)" = "true" ] || exit 0
@@ -169,8 +193,13 @@ if [ "$verdict" = "OVERDUE_EMIT" ]; then
   # Atoms are ~free and auto-push, so even if the agent ignores the box above,
   # the session's recent progress survives a machine death. Best-effort + fully
   # guarded — never lets a brain problem affect this warn-only hook's exit code.
-  BRAIN_LIB="$ROOT/scripts/lib/brain.sh"
-  if [ "$BRAIN_ATOM" = "true" ] && [ -f "$BRAIN_LIB" ]; then
+  BRAIN_LIB=""
+  if command -v fw_lib >/dev/null 2>&1; then
+    BRAIN_LIB="$(fw_lib brain.sh 2>/dev/null || true)"
+  elif [ -f "$_HOOK_PKG/scripts/lib/brain.sh" ]; then
+    BRAIN_LIB="$_HOOK_PKG/scripts/lib/brain.sh"
+  fi
+  if [ "$BRAIN_ATOM" = "true" ] && [ -n "$BRAIN_LIB" ] && [ -f "$BRAIN_LIB" ]; then
     (
       # shellcheck source=../../scripts/lib/brain.sh
       . "$BRAIN_LIB" 2>/dev/null || exit 0

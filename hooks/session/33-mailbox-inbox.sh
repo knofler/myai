@@ -23,10 +23,13 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 
 # Canonical repo-id resolution (same resolver schedule_task.sh / the SCHEDULE
 # banner use) so mail addressed to a repo lands regardless of folder casing.
-for _ridlib in "$ROOT/scripts/lib/repo_id.sh" "$ROOT/AI/scripts/lib/repo_id.sh"; do
-    # shellcheck source=/dev/null
-    [ -f "$_ridlib" ] && . "$_ridlib" && break
-done
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+_ridlib=""
+if command -v fw_lib >/dev/null 2>&1; then _ridlib="$(fw_lib repo_id.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_ridlib" ] && [ -f "$_ridlib" ] && . "$_ridlib"
 if command -v canonical_repo_id >/dev/null 2>&1; then
     REPO=$(canonical_repo_id "$ROOT")
 else
@@ -42,10 +45,10 @@ ADDRS="[\"$HOST\",\"$HOST/$REPO_LC\",\"$REPO_LC\"]"
 # Host→gateway calls MUST carry x-gateway-local-token (enforce=true 401s the
 # Docker bridge IP otherwise → silent empty banner). Same lib the SCHEDULE
 # banner sources.
-for _gwlib in "$ROOT/scripts/lib/gateway.sh" "$ROOT/AI/scripts/lib/gateway.sh"; do
-    # shellcheck source=/dev/null
-    [ -f "$_gwlib" ] && . "$_gwlib" && break
-done
+_gwlib=""
+if command -v fw_lib >/dev/null 2>&1; then _gwlib="$(fw_lib gateway.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_gwlib" ] && [ -f "$_gwlib" ] && . "$_gwlib"
 GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
 
 # ── Swarm awareness (plan/SWARM_COORDINATOR_PLAN.md rows 5–6) ───────────────
@@ -56,14 +59,17 @@ GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
 # (2) Active claims in this repo — only while a swarm is active on this Mac
 #     (~/.myai/swarm/active.<host>, same gate as hooks/pre-tool/04), and only
 #     printed when any exist. Silent when the gateway is down.
-# Master: scripts/, managed: AI/scripts/.
-for _sdir in "$ROOT/scripts" "$ROOT/AI/scripts"; do
-    [ -f "$_sdir/config_journal.sh" ] || continue
-    bash "$_sdir/config_journal.sh" scan-bg >/dev/null 2>&1
-    if [ -f "$_sdir/lib/claims.sh" ] && [ -f "${SWARM_DIR:-$HOME/.myai/swarm}/active.$HOST" ]; then
+# Resolved strictly from the installed myai package (ADR-041).
+_cj=""
+if command -v fw_script >/dev/null 2>&1; then _cj="$(fw_script config_journal.sh 2>/dev/null || true)"; fi
+if [ -n "$_cj" ] && [ -f "$_cj" ]; then
+    bash "$_cj" scan-bg >/dev/null 2>&1
+    _cl_lib=""
+    if command -v fw_lib >/dev/null 2>&1; then _cl_lib="$(fw_lib claims.sh 2>/dev/null || true)"; fi
+    if [ -n "$_cl_lib" ] && [ -f "$_cl_lib" ] && [ -f "${SWARM_DIR:-$HOME/.myai/swarm}/active.$HOST" ]; then
         _claims=$( (
             # shellcheck source=/dev/null
-            . "$_sdir/lib/claims.sh"
+            . "$_cl_lib"
             cl_resolve "$ROOT/.claim-probe" >/dev/null 2>&1 || exit 0
             KL_TIMEOUT=3 cl_list_repo "$CL_REPO_ID"
         ) 2>/dev/null )
@@ -72,8 +78,7 @@ for _sdir in "$ROOT/scripts" "$ROOT/AI/scripts"; do
             printf '%s\n' "$_claims"
         fi
     fi
-    break
-done
+fi
 
 resp=$(curl -sf -m 4 -X POST "$URL" -H 'content-type: application/json' \
     -H "x-gateway-local-token: $GATEWAY_LOCAL_TOKEN" \

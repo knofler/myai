@@ -2,11 +2,21 @@
 // (machine-readable) and the /status page (human UI) so they never drift.
 //
 // Aggregates the health of every customer-facing component: the gateway
-// (deep health), the dashboard's own MongoDB connection, the CLI task-runner,
-// rolling uptime, and the incident log. No tenant data — up/down + latency only.
+// (deep health), MongoDB (pinged DIRECTLY — never inferred from the gateway),
+// the dashboard's own data path, the CLI task-runner, rolling uptime, and the
+// incident log. No tenant data — up/down + latency only.
+//
+// Hosted (Vercel) has no gateway to reach, by design. There the gateway row
+// comes from the swarm_live snapshots the Macs' gateways publish to Atlas
+// (lib/swarm-snapshot.ts): operational while the freshest is under 2 minutes
+// old, degraded when every one is older, down only when none exists. This page
+// is public, so it says how many Macs and how long ago — never their names.
 
+import mongoose from 'mongoose';
 import { connectDB, Task } from './db';
 import { GATEWAY_HTTP_URL } from './gateway';
+import { DEFAULT_TENANT_ID } from './tenant-cookie';
+import { readSwarmSnapshot } from './swarm-snapshot';
 import { readRunnerHealth, getRunnerLiveness } from './runner-health';
 import { readIncidents, hasActiveIncident, type Incident } from './incidents';
 
@@ -58,7 +68,14 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
   }
 }
 
-async function checkGateway(): Promise<{ gateway: Component; mongo: Component }> {
+/** What the gateway's /health/deep says about Mongo, when the gateway answered. */
+interface GatewayMongoView {
+  status?: string;
+  failoverHost?: string;
+  failoverActive: boolean;
+}
+
+async function checkGateway(): Promise<{ gateway: Component; mongo: GatewayMongoView | null }> {
   const start = Date.now();
   try {
     const res = await fetchWithTimeout(`${GATEWAY_HTTP_URL}/health/deep`);
@@ -74,23 +91,81 @@ async function checkGateway(): Promise<{ gateway: Component; mongo: Component }>
     };
     const gwStatus: CompStatus =
       body.status === 'healthy' ? 'operational' : body.status === 'degraded' ? 'degraded' : 'down';
-    const mongoRaw = body.checks?.mongodb?.status;
-    // Read-side failover (MYAI_DB_FAILOVER=local): the gateway is serving
-    // READS from the local mirror — show why mongo is degraded, not just that it is.
     const failover = body.checks?.mongodb?.details?.failover;
-    const mongo: Component = {
-      status: mongoRaw === 'up' ? 'operational' : mongoRaw === 'degraded' ? 'degraded' : 'down',
-      ...(failover?.active
-        ? { detail: `READ-ONLY failover to local mirror (${failover.failoverUriHost ?? 'local'}) — primary unreachable` }
-        : {}),
-    };
-    return { gateway: { status: gwStatus, latencyMs }, mongo };
-  } catch {
     return {
-      gateway: { status: 'down', latencyMs: Date.now() - start, detail: 'unreachable' },
-      mongo: { status: 'down', detail: 'gateway unreachable' },
+      gateway: { status: gwStatus, latencyMs },
+      mongo: { status: body.checks?.mongodb?.status, failoverActive: !!failover?.active, failoverHost: failover?.failoverUriHost },
+    };
+  } catch {
+    return { gateway: await gatewayFromSnapshots(Date.now() - start), mongo: null };
+  }
+}
+
+/** "now", "45s", "3m", "2h", "4d" — how long ago a snapshot was published. */
+export function ageText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86_400)}d ago`;
+}
+
+/**
+ * The gateway row when no gateway answers (always on the hosted app): read the
+ * swarm_live snapshots the Macs publish. Host names stay off this public page.
+ */
+export function gatewayFromSnapshotHosts(hosts: { ageMs: number; stale: boolean }[], latencyMs?: number): Component {
+  if (hosts.length === 0) {
+    return { status: 'down', ...(latencyMs !== undefined ? { latencyMs } : {}), detail: 'unreachable, and no Mac has published a snapshot' };
+  }
+  const fresh = hosts.filter((h) => !h.stale);
+  const newest = Math.min(...hosts.map((h) => h.ageMs));
+  const macs = `${hosts.length} Mac${hosts.length === 1 ? '' : 's'}`;
+  if (fresh.length > 0) {
+    return { status: 'operational', detail: `runs on your Mac (${fresh.length} of ${macs} live) · last seen ${ageText(newest)} via snapshot` };
+  }
+  return { status: 'degraded', detail: `runs on your Mac · last seen ${ageText(newest)} via snapshot (${macs}, none in the last 2 minutes)` };
+}
+
+async function gatewayFromSnapshots(latencyMs: number): Promise<Component> {
+  try {
+    const snap = await readSwarmSnapshot(DEFAULT_TENANT_ID);
+    return gatewayFromSnapshotHosts(snap?.source.hosts ?? [], latencyMs);
+  } catch {
+    return { status: 'down', latencyMs, detail: 'unreachable' };
+  }
+}
+
+/** Ping MongoDB directly — the same connection the dashboard reads with. */
+async function checkMongo(): Promise<Component> {
+  const start = Date.now();
+  try {
+    await connectDB();
+    const db = mongoose.connection.db;
+    if (!db) throw new Error('no database handle');
+    await db.admin().ping();
+    return { status: 'operational', latencyMs: Date.now() - start };
+  } catch {
+    return { status: 'down', latencyMs: Date.now() - start, detail: 'database unreachable' };
+  }
+}
+
+/**
+ * The Mongo row: the direct ping decides up/down. When the gateway answered
+ * and is serving READS from its local mirror (MYAI_DB_FAILOVER=local), that
+ * degrades it and says why — the gateway's own view of the primary.
+ */
+export function mongoComponent(direct: Component, gw: GatewayMongoView | null): Component {
+  if (direct.status === 'down') return direct;
+  if (gw?.failoverActive) {
+    return {
+      ...direct,
+      status: 'degraded',
+      detail: `READ-ONLY failover to local mirror (${gw.failoverHost ?? 'local'}) — primary unreachable`,
     };
   }
+  return direct;
 }
 
 async function checkDashboard(): Promise<Component> {
@@ -140,8 +215,9 @@ export function overallOf(components: Component[], incidentActive: boolean): Com
 
 /** Assemble the full public status snapshot. Never throws. */
 export async function getPublicStatus(): Promise<PublicStatus> {
-  const [gw, dashboard, runnerHealth, runnerLiveness, incidents, uptime] = await Promise.all([
+  const [gw, mongoDirect, dashboard, runnerHealth, runnerLiveness, incidents, uptime] = await Promise.all([
     checkGateway(),
+    checkMongo(),
     checkDashboard(),
     readRunnerHealth(),
     getRunnerLiveness().catch(() => ({ thresholdMinutes: 25, alive: true, lastHeartbeatAt: null, lastMachine: null, machines: [] })),
@@ -152,7 +228,7 @@ export async function getPublicStatus(): Promise<PublicStatus> {
   const components = {
     gateway: gw.gateway,
     dashboard,
-    mongo: gw.mongo,
+    mongo: mongoComponent(mongoDirect, gw.mongo),
     runner: runnerComponent(runnerHealth, runnerLiveness),
   };
   const overall = overallOf(Object.values(components), hasActiveIncident(incidents));

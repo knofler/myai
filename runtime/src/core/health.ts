@@ -7,7 +7,7 @@ import { isConfigured as isLlmConfigured } from '../llm/provider.js';
 import { getAgentCount, getSkillCount } from '../agents/loader.js';
 import { listAdapters, getChannelSessionCount } from '../channels/registry.js';
 import { getVectorCount } from '../memory/vector-store.js';
-import { getMongoReconnectState } from './db-reconnect.js';
+import { getMongoReconnectState, getConnectionWatchdogState } from './db-reconnect.js';
 
 const log = createChildLogger({ module: 'health' });
 
@@ -61,6 +61,12 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ result: T; latencyMs: n
 
 // ── Individual probes ─────────────────────────────────────
 
+/** The connection watchdog's view, only while it is tracking a drop. */
+function watchdogDetails(): { watchdog?: ReturnType<typeof getConnectionWatchdogState> } {
+  const wd = getConnectionWatchdogState();
+  return wd && (wd.downSince || wd.gaveUp) ? { watchdog: wd } : {};
+}
+
 async function checkMongodb(): Promise<ComponentHealth> {
   const connected = isConnected();
   if (!connected) {
@@ -74,6 +80,7 @@ async function checkMongodb(): Promise<ComponentHealth> {
         state: 'disconnected',
         ...(bootFailure ? { bootFailure } : {}),
         ...(reconnect.active || reconnect.attempts > 0 ? { reconnect } : {}),
+        ...(watchdogDetails()),
       },
     };
   }

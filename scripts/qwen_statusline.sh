@@ -14,7 +14,11 @@
 # pid) — no gateway or Ollama call, so it is instant and never hangs the chat.
 # Claude Code pipes session JSON on stdin; it is ignored.
 # Env: QWEN_STATE (~/.myai/qwen-lane) · QWEN_STATE_FILE. Tests: scripts/tests/test_qwen_lane.sh
-QWEN_STATE="${QWEN_STATE:-${MYAI_HOME:-$HOME/.myai}/qwen-lane}"
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
+QWEN_STATE="${QWEN_STATE:-$(myai_state_home)/qwen-lane}"
 STATE_FILE="${QWEN_STATE_FILE:-$QWEN_STATE/state.json}"
 pid="$(cat "$QWEN_STATE/lock/pid" 2>/dev/null)"
 if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then

@@ -14,6 +14,7 @@
 // via dynamic import so mongoose never enters a client bundle.
 import mongoose from 'mongoose';
 import { connectDB } from '@/lib/db';
+import { phaseSummary, planStage, type PlanPhase } from '@/lib/plans';
 import { tenantFilter } from '@/lib/tenant-cookie';
 import {
   ackMailAtlas,
@@ -114,9 +115,84 @@ const liveOnly = (what: string): Handler => async () => ({
   reason: `${what} is live state inside the local gateway on the office Mac and is not stored in Atlas — open the local dashboard (localhost:3210) to see it.`,
 });
 
+/** workstreams/store.ts parity — the myAI app's main screen from Atlas (hosted).
+ *  list: cards (no Details/refs; last 3 timeline entries), newest first, done
+ *  streams older than 30 days hidden unless includeDone; get: the full stream.
+ *  Read-only — writes go through the gateway (audited). */
+const WORKSTREAM_STAGES = ['idea', 'planning', 'waiting', 'in-progress', 'checking', 'done', 'paused', 'blocked'];
+// Atlas returns BSON Dates; the gateway's JSON-RPC path returns ISO strings.
+// The UI sorts with updatedAt.localeCompare, so match the gateway's shape.
+const asJson = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+const workstreamList: Handler = async (tenantId, a) => {
+  const q: Record<string, unknown> = { ...tenantFilter(tenantId) };
+  const stage = str(a.stage);
+  if (stage && WORKSTREAM_STAGES.includes(stage)) q.stage = stage;
+  if (str(a.repo)) q.repo = str(a.repo);
+  if (!q.stage && a.includeDone !== true) {
+    q.$or = [{ stage: { $ne: 'done' } }, { updatedAt: { $gte: new Date(Date.now() - 30 * 86_400_000) } }];
+  }
+  const limit = Math.min(Math.max(Math.trunc(num(a.limit) || 100), 1), 300);
+  const docs = await (await col('workstreams')).find(q, { projection: { _id: 0, __v: 0, details: 0, refs: 0, rev: 0 } })
+    .sort({ updatedAt: -1 }).limit(limit).toArray();
+  const streams = docs.map(({ history, ...rest }) => ({ ...rest, recent: Array.isArray(history) ? history.slice(-3) : [] })) as Array<Record<string, unknown>>;
+  const waitingCount = streams.reduce((n, s) => n + (Array.isArray(s.waitingOnOperator) ? s.waitingOnOperator.length : 0), 0);
+  return asJson({ streams, waitingCount });
+};
+const workstreamGet: Handler = async (tenantId, a) => {
+  const streamId = str(a.streamId);
+  if (!streamId) return null;
+  return asJson(await (await col('workstreams')).findOne({ ...tenantFilter(tenantId), streamId }, { projection: { _id: 0, __v: 0, rev: 0 } }));
+};
+
+/** plans/store.ts parity — the Plans pages from Atlas (hosted). list: cards
+ *  (no body/history), newest first, archived only with includeArchived, with
+ *  the same stage + phase line the gateway computes (lib/plans.ts); get: the
+ *  full plan. Read-only — writes go through the gateway (audited). */
+const PLAN_KINDS = ['plan', 'mock', 'jam', 'brief', 'routine'];
+const planDocList: Handler = async (tenantId, a) => {
+  const q: Record<string, unknown> = { ...tenantFilter(tenantId) };
+  if (str(a.repo)) q.repo = str(a.repo);
+  if (str(a.product)) q.product = str(a.product);
+  if (str(a.workstreamId)) q.workstreamId = str(a.workstreamId);
+  const kind = str(a.kind);
+  if (kind && PLAN_KINDS.includes(kind)) q.kind = kind;
+  if (a.includeArchived !== true) q.archived = { $ne: true };
+  const limit = Math.min(Math.max(Math.trunc(num(a.limit) || 300), 1), 500);
+  const docs = await (await col('plan_docs')).find(q, { projection: { _id: 0, __v: 0, body: 0, history: 0, appFields: 0, hash: 0, parserVersion: 0, rev: 0, tenantId: 0 } })
+    .sort({ updatedAt: -1 }).limit(limit).toArray();
+  const plans = docs.map((d) => {
+    const phases = (Array.isArray(d.phases) ? d.phases : []) as PlanPhase[];
+    return { ...d, phases, archived: !!d.archived, stage: planStage(phases, !!d.archived), progress: phaseSummary(phases) };
+  });
+  return asJson({ plans });
+};
+const planDocGet: Handler = async (tenantId, a) => {
+  const planId = str(a.planId);
+  if (!planId) return null;
+  const d = await (await col('plan_docs')).findOne({ ...tenantFilter(tenantId), planId }, { projection: { _id: 0, __v: 0, appFields: 0, parserVersion: 0, rev: 0, tenantId: 0 } });
+  if (!d) return null;
+  const phases = (Array.isArray(d.phases) ? d.phases : []) as PlanPhase[];
+  return asJson({ ...d, phases, archived: !!d.archived, stage: planStage(phases, !!d.archived), progress: phaseSummary(phases) });
+};
+
+/** notifier.ts getNotificationHistory parity — the bell, the toasts and
+ *  /notifications on the hosted app. The gateway records every event to
+ *  Atlas (`notifications`); newest first, JSON-shaped (ISO dates). */
+const notificationsHistory: Handler = async (tenantId, a) => {
+  const limit = Math.min(Math.max(Math.trunc(num(a.limit) || 20), 1), 200);
+  const docs = await (await col('notifications')).find({ ...tenantFilter(tenantId) }, { projection: { _id: 0, __v: 0, tenantId: 0, dedupKey: 0 } })
+    .sort({ sentAt: -1 }).limit(limit).toArray();
+  return asJson({ count: docs.length, notifications: docs });
+};
+
 const HANDLERS: Record<string, Handler> = {
   job_history_search: jobHistorySearch,
   tasks_list: tasksList,
+  workstream_list: workstreamList,
+  workstream_get: workstreamGet,
+  notifications_history: notificationsHistory,
+  plan_doc_list: planDocList,
+  plan_doc_get: planDocGet,
   repos_list: reposList,
   mail_inbox: mailInbox,
   mail_ack: (t, a) => ackMailAtlas(t, String(a.id ?? ''), String(a.ackedBy ?? 'operator (dashboard) · cloud')),

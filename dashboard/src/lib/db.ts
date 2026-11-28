@@ -21,7 +21,8 @@ export async function connectDB(): Promise<typeof mongoose> {
 
   if (!cached!.promise) {
     cached!.promise = mongoose.connect(MONGODB_URI, {
-      dbName: 'myai',
+      // The gateway's database (MONGODB_NAME, as the gateway reads it); 'myai' everywhere but the CI stack.
+      dbName: process.env.MONGODB_NAME || 'myai',
       serverSelectionTimeoutMS: 5000,
       bufferCommands: false,
       // Atlas M0 free tier caps total connections at 500. The driver default

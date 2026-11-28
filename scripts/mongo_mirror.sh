@@ -47,6 +47,10 @@
 # Library mode (unit tests): MONGO_MIRROR_LIB_ONLY=1 sources the pure helpers
 # only (mask_uri / db_from_uri / swap_uri_db / build_ns_includes) and runs nothing.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -220,7 +224,7 @@ mirror_coverage_json() {
 # — a record failure never fails the mirror itself.
 write_last_run() {
   local rc="${1:-1}" direction="${2:-}" db="${3:-}" collections="${4:-}"
-  local home="${MYAI_HOME:-$HOME/.myai}"
+  local home; home="$(myai_state_home)"
   mkdir -p "$home" 2>/dev/null || return 0
   {
     printf 'epoch=%s\n' "$(date +%s)"
@@ -269,7 +273,7 @@ db_datasize() {
 # folds into state/mongo-mirror-status.json for the dashboard replica row.
 capture_coverage() {
   local from="$1" to="$2" db="$3" deny="$4"
-  local home="${MYAI_HOME:-$HOME/.myai}" atlas_tsv local_tsv datasize json
+  local home atlas_tsv local_tsv datasize json; home="$(myai_state_home)"
   atlas_tsv="$(collection_counts "$from" "$db")"
   if [ -z "$atlas_tsv" ]; then
     c_warn "coverage: could not read source collection counts — skipping coverage artifact"

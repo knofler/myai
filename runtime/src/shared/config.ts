@@ -159,6 +159,34 @@ function deepMerge(target: any, source: any): any {
   return result;
 }
 
+/**
+ * Collections that stay writable (and journalled) while local failover is
+ * active, with no .env line at all. The swarm's own machinery: mail, tasks,
+ * leases (presence, claims, master badge) and recurring_tasks. That last one
+ * is here because an operator job-registration script reported "registered" during an
+ * Atlas outage while every write was being rejected (2026-11-24,
+ * mail-0a19627b). Failover itself stays opt-in (MYAI_DB_FAILOVER=local).
+ */
+export const DEFAULT_FAILOVER_WRITABLE: readonly string[] = [
+  'mailbox_messages',
+  'tasks',
+  'keyed_leases',
+  'recurring_tasks',
+];
+
+/**
+ * MYAI_DB_FAILOVER_WRITABLE semantics:
+ * - unset or blank: the defaults
+ * - a comma list: the defaults PLUS those names
+ * - `none` / `off` / `false` / `0`: fully read-only
+ */
+export function resolveFailoverWritable(raw: string | undefined): string[] {
+  const v = (raw ?? '').trim();
+  if (['none', 'off', 'false', '0'].includes(v.toLowerCase())) return [];
+  const extra = v.split(',').map((s) => s.trim()).filter(Boolean);
+  return [...new Set([...DEFAULT_FAILOVER_WRITABLE, ...extra])];
+}
+
 export function loadConfig(configPath?: string): GatewayConfig {
   assertJwtSecretNotPublished();
   assertLocalTokenNotPublished();
@@ -201,6 +229,10 @@ export function loadConfig(configPath?: string): GatewayConfig {
     config.database.failover = 'none';
   }
   if (process.env.MYAI_DB_FAILOVER_URI) config.database.failoverUri = process.env.MYAI_DB_FAILOVER_URI;
+  // Collections that stay writable (and journalled) during failover —
+  // RUNBOOK mode 3b. Code default since 2026-11-24, not only the operator's
+  // .env: see resolveFailoverWritable.
+  config.database.failoverWritable = resolveFailoverWritable(process.env.MYAI_DB_FAILOVER_WRITABLE);
   if (process.env.AI_ROOT) config.aiRoot = process.env.AI_ROOT;
   if (process.env.LOG_LEVEL) config.logging.level = process.env.LOG_LEVEL;
   if (process.env.EMBEDDING_PROVIDER) config.memory.embedding.provider = process.env.EMBEDDING_PROVIDER as 'local' | 'openai';
@@ -472,7 +504,9 @@ export interface BrainObfuscationConfig {
  * this low-level config module free of the heavier brain.ts import graph).
  */
 function myaiHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.MYAI_HOME || join(homedir(), '.myai');
+  const h = env.MYAI_HOME || '';
+  const framework = !!h && existsSync(join(h, 'scripts', 'lib', 'brain.sh')) && existsSync(join(h, 'runtime'));
+  return h && !framework ? h : join(homedir(), '.myai');
 }
 
 function obfuscateSaltPath(env: NodeJS.ProcessEnv = process.env): string {

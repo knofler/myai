@@ -69,6 +69,10 @@
 # Dependency-free besides docker + tar (jq used opportunistically for the
 # manifest, same fallback discipline as hosted_brain_backup.sh).
 set -uo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -76,7 +80,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MONGO_TOOLS_IMAGE="${MONGO_TOOLS_IMAGE:-mongo:7}"
 GATEWAY_CONTAINER="${GATEWAY_CONTAINER:-myai-gateway}"
 
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 BACKUP_DIR_DEFAULT="${GATEWAY_MONGO_BACKUP_DIR:-$MYAI_HOME/gateway-mongo-backups}"
 RETENTION_DAYS="${GATEWAY_MONGO_BACKUP_RETENTION_DAYS:-14}"
 
@@ -121,7 +125,7 @@ resolve_src() {
 # top-level constant) so a caller overriding MYAI_HOME per-invocation (tests)
 # is honored correctly.
 write_last_run() {
-  local home="${MYAI_HOME:-$HOME/.myai}"
+  local home; home="$(myai_state_home)"
   mkdir -p "$home" 2>/dev/null || return 0
   {
     printf 'timestamp: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -188,7 +192,7 @@ if [ "$MODE" = "restore" ]; then
   command -v docker >/dev/null 2>&1 || { echo "✗ docker not found on PATH" >&2; exit 127; }
 
   say "restoring $ARCHIVE_IN → $(mask_uri "$TO_URI")…"
-  if ! docker run --rm "${NET_FLAGS[@]}" \
+  if ! docker run --rm ${NET_FLAGS[@]+"${NET_FLAGS[@]}"} \
       -v "$STAGE:/dump" -e TO="$TO_URI" \
       "$MONGO_TOOLS_IMAGE" sh -c "mongorestore --uri=\"\$TO\" --archive=/dump/mongo.archive.gz --gzip $DROP_FLAG --quiet"; then
     echo "✗ restore FAILED — target may be partially restored" >&2
@@ -243,7 +247,7 @@ say "  archive: $ARCHIVE"
 # for the restore-drill to cross-check against after restore (ADR-037 §4).
 COUNTS_JSON="{}"
 if command -v jq >/dev/null 2>&1; then
-  counts_raw="$(docker run --rm "${NET_FLAGS[@]}" "$MONGO_TOOLS_IMAGE" \
+  counts_raw="$(docker run --rm ${NET_FLAGS[@]+"${NET_FLAGS[@]}"} "$MONGO_TOOLS_IMAGE" \
     mongosh "$SRC_URI_RESOLVED" --quiet --eval '
       const out = {};
       db.getCollectionNames().forEach(function(c) { out[c] = db.getCollection(c).countDocuments({}); });
@@ -256,7 +260,7 @@ if command -v jq >/dev/null 2>&1; then
   fi
 fi
 
-if ! docker run --rm "${NET_FLAGS[@]}" \
+if ! docker run --rm ${NET_FLAGS[@]+"${NET_FLAGS[@]}"} \
     -v "$STAGE:/dump" -e SRC="$SRC_URI_RESOLVED" \
     "$MONGO_TOOLS_IMAGE" sh -c 'mongodump --uri="$SRC" --archive=/dump/mongo.archive.gz --gzip --quiet'; then
   echo "✗ mongodump FAILED — no archive written" >&2

@@ -30,6 +30,11 @@
 # the lockdown. See plan/MULTI_ORG_AUTH.md + documentation/MULTI_ORG_WORKFLOW.md.
 #
 # Always non-fatal. bash 3.2-safe (no associative arrays). set +e throughout.
+# shellcheck source=/dev/null
+# Fail-soft: a hook copied into a repo without scripts/lib still runs (default ~/.myai).
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 
 # Host-only — inside the gateway container CLAUDE_CONFIG_DIR is meaningless.
@@ -46,7 +51,7 @@ _op_policy_file() {
     *) [ -f "$MYAI_OPERATOR_POLICY" ] || return 1; printf '%s' "$MYAI_OPERATOR_POLICY"; return 0 ;;
   esac
   here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
-  for cand in "${MYAI_HOME:-$HOME/.myai}/operator_org_policy.conf" "$here/config/operator_org_policy.conf"; do
+  for cand in "$(myai_state_home)/operator_org_policy.conf" "$here/config/operator_org_policy.conf"; do
     [ -f "$cand" ] && { printf '%s' "$cand"; return 0; }
   done
   return 1

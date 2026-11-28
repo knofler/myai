@@ -57,9 +57,15 @@ USAGE_PCT="--"
 # scripts/lib/local_state.sh. Directory-based tree detection since the real
 # file is hostname-suffixed, not the bare name.
 local_state_path() { printf '%s' "$1"; }  # fallback if lib below is missing
-LOCAL_STATE_LIB="$ROOT/scripts/lib/local_state.sh"
-[ -f "$LOCAL_STATE_LIB" ] || LOCAL_STATE_LIB="$ROOT/AI/scripts/lib/local_state.sh"
-[ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+LOCAL_STATE_LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LOCAL_STATE_LIB="$(fw_lib local_state.sh 2>/dev/null || true)"
+fi
+# shellcheck source=/dev/null
+[ -n "$LOCAL_STATE_LIB" ] && [ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
 METRICS_FILE="$ROOT/state/.session-metrics"
 [ -d "$ROOT/state" ] || METRICS_FILE="$ROOT/AI/state/.session-metrics"
 METRICS_FILE="$(local_state_path "$METRICS_FILE")"

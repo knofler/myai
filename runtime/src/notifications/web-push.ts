@@ -127,7 +127,8 @@ function buildPayload(event: NotifyEvent): string {
     body: event.message ?? '',
     level: event.level,
     type: event.type,
-    url: '/notifications',
+    // The page to open: the event's own (same-origin path only), else the list.
+    url: typeof event.data?.url === 'string' && /^\/(?!\/)/.test(event.data.url) ? event.data.url : '/notifications',
     sentAt: event.timestamp,
   });
 }

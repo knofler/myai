@@ -9,10 +9,8 @@ import { StatCard, Card, EmptyState } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { DataTable } from '@/components/ui/data-table';
 import { GATEWAY_URL } from '@/lib/gateway';
-import { connectDB, RepoCard } from '@/lib/db';
-import { getActiveTenant, tenantFilter } from '@/lib/tenant';
-import { getRegistryCounts } from '@/lib/registry-cache';
-import { timeAgo } from '@/lib/format';
+import { fmtSydney, timeAgo } from '@/lib/format';
+import { atomTitle, foldRepeats, healthTrend, newestAtoms, writtenToday } from '@/lib/brain-view';
 import {
   fetchBrainExplore, fetchBrainHealth, fetchBanditStats, fetchRouterTrainReadiness, formatBrainStamp, parseBrainStamp,
   type BrainAtomMeta, type BrainHealth, type BrainSection, type BanditStats, type RouterTrainReadiness, type BrainExplore,
@@ -137,46 +135,6 @@ function HealthCard({ health }: { health: BrainHealth }) {
         <div>
           <p className="text-xs text-[rgb(var(--text-muted))] mb-1">Trend</p>
           <HealthTrend history={health.history} />
-        </div>
-      </div>
-    </Card>
-  );
-}
-
-/** Compact, friendly health summary for the primary Brain page (phase 5b) —
- *  same score the Advanced tab's detailed HealthCard computes, plus the one
- *  capture-rate sentence, in plain language. Lives one screen away from the
- *  ask box rather than behind the Advanced tab, per the tech handoff's "one
- *  ask/search page" brief. Detail (freshness/coverage/contradictions/recall
- *  breakdown, trend chart) stays a tap away under Advanced — this card is the
- *  headline, not the explorer. */
-function MemoryHealthSummary({ health }: { health: BrainHealth | null }) {
-  if (!health) {
-    return (
-      <Card title="Memory health">
-        <EmptyState>Health hasn&apos;t been measured yet.</EmptyState>
-      </Card>
-    );
-  }
-  const style = GRADE_STYLE[health.grade];
-  const { captureCoverage, captureCoverageSampleSize, captureCoverageWindowDays } = health.signals;
-  const captureCopy = captureCoverage === null || captureCoverage === undefined
-    ? "Not enough recent sessions yet to tell how reliably it's capturing."
-    : `Captured ${Math.round(captureCoverage * 100)}% of sessions over the last ${captureCoverageWindowDays ?? 7} days (${captureCoverageSampleSize ?? 0} observed).`;
-
-  return (
-    <Card title="Memory health" meta={`updated ${timeAgo(new Date(health.computedAt))}`} accent={style.accent}>
-      <div className="p-4 flex flex-col sm:flex-row sm:items-center gap-5">
-        <div className="flex items-baseline gap-2 shrink-0">
-          <span className={`text-4xl font-bold ${style.text}`}>{health.score}</span>
-          <span className="text-[rgb(var(--text-muted))] text-sm">/100</span>
-          <Badge className={KIND_BADGE.memory}>{health.grade}</Badge>
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-sm text-[rgb(var(--text-secondary))]">{captureCopy}</p>
-          <Link href="/brain?tab=advanced" className="mt-1 inline-block text-xs text-teal-400 hover:underline">
-            See freshness, coverage, contradictions & recall detail
-          </Link>
         </div>
       </div>
     </Card>
@@ -543,6 +501,9 @@ function isAdvancedSubtab(tab: string): tab is AdvancedSubtab {
 // doesn't add a new read path, just reuses it on the page most people land on.
 const TAB_SECTIONS: Record<string, BrainSection[]> = {
   overview: ['atoms', 'provenance'],
+  memories: ['atoms'],
+  sessions: ['atoms', 'provenance'],
+  projects: [],
   advanced: [],
   atoms: ['atoms'],
   search: [],
@@ -569,104 +530,204 @@ function buildRecallCounts(provenance: BrainExplore['provenance']): Map<string, 
   return counts;
 }
 
-async function fetchKnownStats(): Promise<{ repos: number; skills: number; agents: number }> {
-  let repos = 0;
-  try {
-    await connectDB();
-    const tenantId = await getActiveTenant();
-    repos = await RepoCard.countDocuments(tenantFilter(tenantId));
-  } catch {
-    repos = 0;
-  }
-  const registry = await getRegistryCounts();
-  return { repos, skills: registry.skills, agents: registry.agents };
-}
-
-function MemoryCore({ count }: { count: number }) {
+function AtomRow({ a, recalls, count = 1 }: { a: BrainAtomMeta; recalls?: number; count?: number }) {
+  const type = KNOWN_TYPE[a.kind] ?? KNOWN_TYPE.memory;
+  const when = parseBrainStamp(a.written);
   return (
-    <div className="relative flex flex-col items-center justify-center py-6">
-      <div
-        aria-hidden="true"
-        className="absolute h-36 w-36 animate-pulse rounded-full bg-gradient-to-br from-fuchsia-500/30 via-blue-500/25 to-teal-400/20 blur-2xl"
-      />
-      <div
-        aria-hidden="true"
-        className="absolute h-20 w-20 rounded-full bg-gradient-to-br from-fuchsia-400/40 to-blue-400/30 blur-xl [animation:pulse_3s_ease-in-out_infinite]"
-      />
-      <div className="relative text-center">
-        <p className="text-4xl font-bold tabular-nums text-[rgb(var(--text-primary))] sm:text-5xl">{count.toLocaleString()}</p>
-        <p className="mt-1 text-sm text-[rgb(var(--text-muted))]">memories</p>
+    <li className="flex items-start gap-3 px-4 py-3">
+      <div className="flex shrink-0 flex-col items-start gap-1">
+        <Badge className={type.badge}>{type.label}</Badge>
+        {a.topic && a.topic !== 'general' && <span className="text-xs text-[rgb(var(--text-muted))]">{a.topic}</span>}
       </div>
-    </div>
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium text-[rgb(var(--text-primary))] [overflow-wrap:anywhere]">
+          {a.title || atomTitle(a.slug)}
+          {count > 1 && <span className="ml-1.5 text-xs font-normal text-[rgb(var(--text-muted))]">×{count} · newest shown</span>}
+        </p>
+        {a.excerpt && <p className="mt-1 text-sm leading-relaxed text-[rgb(var(--text-secondary))] [overflow-wrap:anywhere]">{a.excerpt}</p>}
+        <p className="mt-0.5 text-xs text-[rgb(var(--text-muted))]">
+          {a.repo || 'General'}
+          {a.host && <> · {a.host}</>} · {when ? fmtSydney(when) : '—'}
+          {recalls != null && <> · used {recalls}×</>}
+        </p>
+      </div>
+      <span className="hidden shrink-0 font-mono text-xs text-[rgb(var(--text-muted))] sm:inline">{a.sha8}</span>
+    </li>
   );
 }
 
-function KnownStatsRow({ repos, skills, agents, decisions }: { repos: number; skills: number; agents: number; decisions: number }) {
+function AtomList({ title, atoms, empty, recallCounts }: { title: string; atoms: BrainAtomMeta[]; empty: string; recallCounts?: Map<string, number> }) {
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      <StatCard label="Repos" value={repos} icon="fleet" tone={repos > 0 ? 'ok' : 'muted'} />
-      <StatCard label="Skills" value={skills} icon="apps" tone={skills > 0 ? 'ok' : 'muted'} />
-      <StatCard label="Agents" value={agents} icon="swarm" tone={agents > 0 ? 'ok' : 'muted'} />
-      <StatCard label="Decisions" value={decisions} icon="audit" tone={decisions > 0 ? 'ok' : 'muted'} />
-    </div>
-  );
-}
-
-function RecentlyLearnedFeed({ atoms, recallCounts }: { atoms: BrainAtomMeta[]; recallCounts: Map<string, number> }) {
-  const recent = [...atoms]
-    .sort((a, b) => (b.written ?? '').localeCompare(a.written ?? ''))
-    .slice(0, 8);
-
-  return (
-    <Card title="Recently learned">
-      {recent.length === 0 ? (
-        <EmptyState>Nothing learned yet — it fills in as your AI works and you talk to it.</EmptyState>
+    <Card title={title}>
+      {atoms.length === 0 ? (
+        <EmptyState>{empty}</EmptyState>
       ) : (
         <ul className="divide-y divide-[rgb(var(--border-subtle))]/50">
-          {recent.map((a) => {
-            const type = KNOWN_TYPE[a.kind] ?? KNOWN_TYPE.memory;
-            const recalls = recallCounts.get(a.file) ?? 0;
-            const when = parseBrainStamp(a.written);
-            return (
-              <li key={a.path} className="flex items-start gap-3 px-4 py-3">
-                <Badge className={`${type.badge} shrink-0`}>{type.label}</Badge>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm text-[rgb(var(--text-primary))]">{a.slug.replace(/[-_]/g, ' ')}</p>
-                  <p className="mt-0.5 text-xs text-[rgb(var(--text-muted))]">
-                    {a.repo || 'General'} · {when ? timeAgo(when) : '—'} · used {recalls}×
-                  </p>
-                </div>
-              </li>
-            );
-          })}
+          {foldRepeats(atoms).map(({ atom: a, count }) => (
+            <AtomRow key={a.path} a={a} count={count} recalls={recallCounts ? recallCounts.get(a.file) ?? 0 : undefined} />
+          ))}
         </ul>
       )}
     </Card>
   );
 }
 
-function KnownView({
-  brain,
-  stats,
-  health,
-}: {
-  brain: BrainExplore;
-  stats: { repos: number; skills: number; agents: number };
-  health: BrainHealth | null;
-}) {
-  const totalMemories = brain.totals.sessions + brain.totals.handoffs + brain.totals.memory;
+/** Health · Remembered · History — the three numbers the canvas opens with. */
+function BrainTiles({ brain, health }: { brain: BrainExplore; health: BrainHealth | null }) {
+  const capture = health?.signals.captureCoverage;
+  return (
+    // One row of three even on a phone (stacked, they pushed the content a
+    // screen down); the secondary line shows from sm.
+    <div className="grid grid-cols-3 gap-2 sm:gap-3">
+      <Link href="/brain?tab=advanced" className="min-w-0 rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-3 hover:bg-[rgb(var(--bg-hover))] sm:p-4">
+        <p className="truncate text-label font-semibold uppercase tracking-wider text-[rgb(var(--text-muted))]"><span className="sm:hidden">Health</span><span className="hidden sm:inline">Memory health</span></p>
+        {health ? (
+          <>
+            <p className="mt-1.5 text-xl font-bold text-[rgb(var(--text-primary))] sm:text-2xl">
+              {health.score}
+              <span className="block text-xs font-normal text-[rgb(var(--text-muted))] sm:inline sm:text-sm"> / 100 · {health.grade}</span>
+            </p>
+            <p className="mt-0.5 hidden text-xs text-[rgb(var(--text-muted))] sm:block">{healthTrend(health.history)}</p>
+          </>
+        ) : (
+          <p className="mt-1.5 text-sm text-[rgb(var(--text-muted))]">Not measured yet</p>
+        )}
+      </Link>
+      <Link href="/brain?tab=memories" className="min-w-0 rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-3 hover:bg-[rgb(var(--bg-hover))] sm:p-4">
+        <p className="text-label font-semibold uppercase tracking-wider text-[rgb(var(--text-muted))]">Remembered</p>
+        <p className="mt-1.5 text-xl font-bold text-[rgb(var(--text-primary))] sm:text-2xl">
+          {brain.totals.memory.toLocaleString()}
+          <span className="block text-xs font-normal text-[rgb(var(--text-muted))] sm:inline sm:text-sm"> memories</span>
+        </p>
+        <p className="mt-0.5 hidden text-xs text-[rgb(var(--text-muted))] sm:block">across {brain.totals.namespaces} projects</p>
+      </Link>
+      <Link href="/brain?tab=sessions" className="min-w-0 rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-3 hover:bg-[rgb(var(--bg-hover))] sm:p-4">
+        <p className="text-label font-semibold uppercase tracking-wider text-[rgb(var(--text-muted))]">History</p>
+        <p className="mt-1.5 text-xl font-bold text-[rgb(var(--text-primary))] sm:text-2xl">
+          {brain.totals.sessions.toLocaleString()}
+          <span className="block text-xs font-normal text-[rgb(var(--text-muted))] sm:inline sm:text-sm"> sessions</span>
+        </p>
+        <p className="mt-0.5 hidden text-xs text-[rgb(var(--text-muted))] sm:block">
+          {brain.totals.handoffs} handoffs
+          {capture != null && <> · {Math.round(capture * 100)}% captured this week</>}
+        </p>
+      </Link>
+    </div>
+  );
+}
+
+/** The other Brain tools, one tap from the Brain page (they keep their URLs). */
+const MORE_IN_BRAIN = [
+  { href: '/ask', label: 'Ask a specialist agent', hint: 'Put a question to one of your agents' },
+  { href: '/search', label: 'Search everything', hint: 'Tasks, plans, repos and memories together' },
+  { href: '/memory', label: 'Learning & sessions', hint: 'What the system has learned, session by session' },
+  { href: '/context', label: 'Your context', hint: 'Download, port or import everything myAI knows' },
+  { href: '/registry', label: 'Agents & skills', hint: 'What your AI can do: agents, skills, hooks, rules' },
+  { href: '/tour', label: 'Brain tour', hint: 'How the brain works, scene by scene' },
+];
+
+function MoreInBrain() {
+  return (
+    <section aria-labelledby="more-brain-h" className="space-y-3">
+      <h2 id="more-brain-h" className="text-body font-semibold text-[rgb(var(--text-primary))]">More in Brain</h2>
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {MORE_IN_BRAIN.map((m) => (
+          <li key={m.href}>
+            <Link href={m.href} className="flex min-h-tap flex-col justify-center rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] px-4 py-2.5 hover:bg-[rgb(var(--bg-hover))]">
+              <span className="text-sm font-medium text-[rgb(var(--text-primary))]">{m.label}</span>
+              <span className="text-xs text-[rgb(var(--text-muted))]">{m.hint}</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+type PrimaryTab = 'overview' | 'memories' | 'sessions' | 'projects';
+const PRIMARY_TABS: readonly PrimaryTab[] = ['overview', 'memories', 'sessions', 'projects'];
+function isPrimaryTab(tab: string): tab is PrimaryTab {
+  return (PRIMARY_TABS as readonly string[]).includes(tab);
+}
+
+function KnownView({ brain, health, tab }: { brain: BrainExplore; health: BrainHealth | null; tab: PrimaryTab }) {
   const recallCounts = buildRecallCounts(brain.provenance);
+  const memories = newestAtoms(brain.atoms, ['memory'], 200);
+  const today = writtenToday(brain.atoms);
+  const truncatedNote = brain.atomsTruncated ? ' (newest shown — the full set is under Advanced › Atoms)' : '';
 
   return (
-    <div className="mx-auto max-w-2xl space-y-8">
+    <div className="space-y-6">
       <AskBrain />
-      <MemoryHealthSummary health={health} />
-      <MemoryCore count={totalMemories} />
-      <KnownStatsRow repos={stats.repos} skills={stats.skills} agents={stats.agents} decisions={brain.totals.handoffs} />
-      <RecentlyLearnedFeed atoms={brain.atoms} recallCounts={recallCounts} />
-      <p className="text-center text-xs text-[rgb(var(--text-muted))]">
-        Want to inspect the store directly? <Link href="/brain?tab=advanced" className="text-teal-400 hover:underline">Open Advanced</Link>.
-      </p>
+      <BrainTiles brain={brain} health={health} />
+
+      {tab === 'overview' && (
+        <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
+          <div className="min-w-0 flex-1">
+            {today.length > 0 ? (
+              <AtomList title={`Written today · ${today.length}`} atoms={today.slice(0, 80)} empty="" recallCounts={recallCounts} />
+            ) : (
+              <AtomList title="Nothing written today yet — most recent" atoms={newestAtoms(brain.atoms, undefined, 8)} empty="Nothing learned yet — it fills in as your AI works and you talk to it." recallCounts={recallCounts} />
+            )}
+          </div>
+          <aside aria-label="How you like to work" className="lg:w-80 lg:shrink-0">
+            <Card title="How you like to work" meta={memories.length > 5 ? <Link href="/brain?tab=memories" className="text-teal-400 hover:underline">All {memories.length} ›</Link> : undefined}>
+              {memories.length === 0 ? (
+                <EmptyState>No memories yet — tell myAI how you like to work and it keeps it here.</EmptyState>
+              ) : (
+                <ul className="divide-y divide-[rgb(var(--border-subtle))]/50">
+                  {memories.slice(0, 5).map((m) => (
+                    <li key={m.path} className="px-4 py-3">
+                      <p className="text-sm font-medium text-[rgb(var(--text-primary))] [overflow-wrap:anywhere]">{m.title || atomTitle(m.slug)}</p>
+                      <p className="mt-0.5 text-xs text-[rgb(var(--text-muted))]">{fmtSydney(parseBrainStamp(m.written), 'date')}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+          </aside>
+        </div>
+      )}
+      {tab === 'memories' && (
+        <AtomList title={`Memories · ${memories.length}${truncatedNote}`} atoms={memories} empty="No memories yet." />
+      )}
+      {tab === 'sessions' && (
+        <AtomList
+          title={`Sessions and handoffs${truncatedNote}`}
+          atoms={newestAtoms(brain.atoms, ['session', 'handoff'], 100)}
+          empty="No sessions recorded yet."
+          recallCounts={recallCounts}
+        />
+      )}
+      {tab === 'projects' && (
+        <DataTable
+          title="Projects the brain knows"
+          meta={`${brain.namespaces.length} namespaces`}
+          searchPlaceholder="Search projects…"
+          columns={[
+            { label: 'Project', sortKey: 'name', mobile: 'title' },
+            { label: 'Sessions', sortKey: 'sessions', mobile: 'meta' },
+            { label: 'Handoffs', sortKey: 'handoffs', mobile: 'meta' },
+            { label: 'Brief', mobile: 'badge' },
+          ]}
+          rows={brain.namespaces.map((n) => ({
+            id: n.name,
+            search: n.name.toLowerCase(),
+            sort: { name: n.name, sessions: n.sessions, handoffs: n.handoffs },
+            cells: [
+              <span key="n" className="font-mono text-[rgb(var(--text-primary))]">{n.name}</span>,
+              <span key="s" className="font-mono text-xs">{n.sessions}</span>,
+              <span key="h" className="font-mono text-xs">{n.handoffs}</span>,
+              <span key="b" className="text-xs text-[rgb(var(--text-muted))]">{n.hasBrief ? 'brief ready' : '—'}</span>,
+            ],
+          }))}
+          defaultSort="sessions"
+          defaultDesc
+          emptyText="No projects yet."
+        />
+      )}
+
+      <MoreInBrain />
     </div>
   );
 }
@@ -705,25 +766,24 @@ function AdvancedSubNav({ active }: { active: AdvancedSubtab }) {
 }
 
 export default async function BrainView({ tab }: { tab: string }) {
-  const resolvedTab = isAdvancedSubtab(tab) ? tab : 'overview';
-  const advancedTab = resolvedTab === 'overview' ? null : resolvedTab;
+  const resolvedTab = isAdvancedSubtab(tab) ? tab : isPrimaryTab(tab) ? tab : 'overview';
+  const advancedTab = isPrimaryTab(resolvedTab) ? null : resolvedTab;
 
-  // Health is fetched for both the primary page (MemoryHealthSummary) and
-  // Advanced (HealthCard) — phase 5b consolidates health score + capture rate
-  // onto the one ask/search page instead of hiding them behind a tab.
-  const [brain, hosted, health, bandit, routerReadiness, knownStats] = await Promise.all([
+  // Health feeds the primary page's Memory health tile and Advanced's
+  // detailed HealthCard.
+  const [brain, hosted, health, bandit, routerReadiness] = await Promise.all([
     fetchBrainExplore(TAB_SECTIONS[resolvedTab] ?? []),
     fetchHostedBrainInfo(),
     advancedTab === 'advanced' || advancedTab === null ? fetchBrainHealth() : Promise.resolve(null),
     advancedTab === 'advanced' ? fetchBanditStats() : Promise.resolve(null),
     advancedTab === 'advanced' ? fetchRouterTrainReadiness() : Promise.resolve(null),
-    advancedTab === null ? fetchKnownStats() : Promise.resolve(null),
   ]);
   if (!brain) return <GatewayDown />;
   if (!brain.initialized) return <NotInitialized />;
 
+  // advancedTab is null exactly when resolvedTab is a primary tab.
   if (advancedTab === null) {
-    return <KnownView brain={brain} stats={knownStats!} health={health} />;
+    return <KnownView brain={brain} health={health} tab={resolvedTab as PrimaryTab} />;
   }
 
   return (

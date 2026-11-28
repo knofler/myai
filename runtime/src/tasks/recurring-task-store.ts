@@ -33,6 +33,7 @@ export interface CreateRecurringTaskInput {
   priority?: TaskPriority;
   assignedAgent?: string;
   recommendedModel?: string;
+  jobClass?: string;
   notes?: string;
   overlapPolicy?: RecurringOverlapPolicy;
   enabled?: boolean;
@@ -49,6 +50,7 @@ export interface UpdateRecurringTaskInput {
   priority?: TaskPriority;
   assignedAgent?: string;
   recommendedModel?: string;
+  jobClass?: string;
   notes?: string;
   overlapPolicy?: RecurringOverlapPolicy;
   enabled?: boolean;
@@ -72,6 +74,7 @@ export interface RecurringTaskView {
   priority: TaskPriority;
   assignedAgent?: string;
   recommendedModel?: string;
+  jobClass?: string;
   notes?: string;
   overlapPolicy: RecurringOverlapPolicy;
   enabled: boolean;
@@ -109,6 +112,7 @@ function toView(doc: IRecurringTask): RecurringTaskView {
     priority: doc.priority,
     assignedAgent: doc.assignedAgent,
     recommendedModel: doc.recommendedModel,
+    jobClass: doc.jobClass,
     notes: doc.notes,
     overlapPolicy: doc.overlapPolicy,
     enabled: doc.enabled,
@@ -144,6 +148,7 @@ export async function createRecurringTask(tenantId: string, input: CreateRecurri
     priority: input.priority ?? 'P2',
     assignedAgent: input.assignedAgent,
     recommendedModel: input.recommendedModel,
+    jobClass: input.jobClass,
     notes: input.notes,
     overlapPolicy: input.overlapPolicy ?? 'skip',
     enabled: input.enabled ?? true,
@@ -170,6 +175,7 @@ export async function updateRecurringTask(tenantId: string, input: UpdateRecurri
   if (input.priority !== undefined) existing.priority = input.priority;
   if (input.assignedAgent !== undefined) existing.assignedAgent = input.assignedAgent;
   if (input.recommendedModel !== undefined) existing.recommendedModel = input.recommendedModel;
+  if (input.jobClass !== undefined) existing.jobClass = input.jobClass || undefined;
   if (input.notes !== undefined) existing.notes = input.notes;
   if (input.overlapPolicy !== undefined) existing.overlapPolicy = input.overlapPolicy;
   if (input.enabled !== undefined) existing.enabled = input.enabled;

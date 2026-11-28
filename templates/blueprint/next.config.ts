@@ -7,6 +7,12 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   // Mongoose is a server-only dependency — keep it out of the client bundle.
   serverExternalPackages: ["mongoose"],
+  experimental: {
+    // Next sizes its build workers from the CPU count, and a CI runner container reports the
+    // host's CPUs (18) inside a ~2 GB memory cap, which OOM-kills `next build`. CI sets
+    // NEXT_BUILD_CPUS=2; unset (local, Vercel) keeps Next's default.
+    cpus: Number(process.env.NEXT_BUILD_CPUS) || undefined,
+  },
 };
 
 // Sentry wraps the config for source-map upload + automatic instrumentation.

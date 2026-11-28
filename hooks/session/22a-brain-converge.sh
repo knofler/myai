@@ -37,9 +37,14 @@ fi
 [ -n "${MYAI_NO_BRAIN_CONVERGE:-}" ] && exit 0
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-LIB="$ROOT/scripts/lib/brain.sh"
-[ -f "$LIB" ] || LIB="$ROOT/AI/scripts/lib/brain.sh"   # managed-repo layout
-[ -f "$LIB" ] || exit 0
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LIB="$(fw_lib brain.sh 2>/dev/null || true)"
+fi
+[ -n "$LIB" ] && [ -f "$LIB" ] || exit 0
 
 # shellcheck disable=SC1090
 . "$LIB" 2>/dev/null || exit 0

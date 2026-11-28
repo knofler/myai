@@ -85,6 +85,17 @@ export function contrastRatio(a: Rgb, b: Rgb): number {
  *  it tints the OS status bar, not a surface. */
 export const BRAND_THEME_COLOR = '#cc4426';
 
+/** Palette for the 1200x630 Open Graph card (app/opengraph-image.tsx). */
+export const OG_PALETTE = {
+  bg: '#0a0a0a',
+  fg: '#f5f5f4',
+  accent: '#e54d2e',
+  white: '#ffffff',
+  muted: '#a1a1aa',
+  body: '#d4d4d8',
+  dim: '#71717a',
+} as const;
+
 export const WCAG_AA_NORMAL = 4.5;
 export const WCAG_AA_LARGE = 3.0;
 

@@ -24,8 +24,12 @@
 #
 # shellcheck shell=bash
 
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 offsite_load_conf() {
-  MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+  MYAI_HOME="$(myai_state_home)"
   local conf="${OFFSITE_BACKUP_CONF:-$MYAI_HOME/offsite-backup.conf}"
   if [ -f "$conf" ]; then
     local k v cur

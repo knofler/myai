@@ -37,6 +37,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from myai_home import state_home as _myai_state_home  # noqa: E402
+
 DEFAULT_MAX_CHARS = 48000
 HARD_MAX_CHARS = 120000
 DEFAULT_TIMEOUT = 180
@@ -201,7 +204,7 @@ def trim_lines(text, max_lines):
 
 # ── re-run marker (a reply already went out but the ack did not) ─────────────
 def marker_path(job_id):
-    d = env("QWEN_STATE_DIR", os.path.join(env("MYAI_HOME", os.path.expanduser("~/.myai")), "qwen-lane", "replied"))
+    d = env("QWEN_STATE_DIR", os.path.join(_myai_state_home(), "qwen-lane", "replied"))
     return d, os.path.join(d, re.sub(r"[^A-Za-z0-9_.-]", "_", job_id))
 
 
@@ -221,7 +224,7 @@ def mark_replied(job_id):
 
 # ── lane state (what the claude-qwen statusLine shows) ───────────────────────
 def state_file():
-    return env("QWEN_STATE_FILE", os.path.join(env("MYAI_HOME", os.path.expanduser("~/.myai")), "qwen-lane", "state.json"))
+    return env("QWEN_STATE_FILE", os.path.join(_myai_state_home(), "qwen-lane", "state.json"))
 
 
 def write_state(**kw):

@@ -1,8 +1,8 @@
 import { loadConfig, setConfig } from '../shared/config.js';
 import { validateAndLog } from '../shared/config-validator.js';
 import { getLogger } from '../shared/logger.js';
-import { connectDB, recordMongoBootFailure, clearMongoBootFailure, redactMongoUri, DEFAULT_TENANT_ID } from '../shared/db.js';
-import { startMongoReconnect, stopMongoReconnect } from './db-reconnect.js';
+import { connectDB, recordMongoBootFailure, clearMongoBootFailure, redactMongoUri, DEFAULT_TENANT_ID, isConnected, reopenDB, wasConnectionEstablished } from '../shared/db.js';
+import { startMongoReconnect, stopMongoReconnect, startConnectionWatchdog, stopConnectionWatchdog } from './db-reconnect.js';
 import { seedReposFromManagedFile, seedReposFromRepoCards } from '../repos/repo-registry.js';
 import { ensureDefaultTenant } from './tenant-keys.js';
 import { ensureBootstrapAdmin } from './user-auth.js';
@@ -34,6 +34,8 @@ import { startSloAlerts, stopSloAlerts } from '../monitoring/slo-alerter.js';
 import { startQueueWaitAlerts, stopQueueWaitAlerts } from '../monitoring/queue-wait-alerter.js';
 import { startSyntheticCanary, stopSyntheticCanary } from '../monitoring/synthetic-canary.js';
 import { startPriorityAgingSweep, stopPriorityAgingSweep } from '../tasks/priority-aging.js';
+import { startSwarmLivePublisher, stopSwarmLivePublisher } from '../swarm/live-publisher.js';
+import { startSwarmActionRelay, stopSwarmActionRelay } from '../swarm/action-relay.js';
 import { startSecurityAnomalyAlerts, stopSecurityAnomalyAlerts } from '../monitoring/security-anomaly-alerter.js';
 import { startPoolCapacityAlerts, stopPoolCapacityAlerts } from '../monitoring/pool-capacity-alerter.js';
 import { startAtlasClusterHealthAlerts, stopAtlasClusterHealthAlerts } from '../monitoring/atlas-cluster-health-alerter.js';
@@ -235,6 +237,19 @@ export async function bootstrap(configPath?: string): Promise<void> {
     });
   }
 
+  // An ESTABLISHED connection that drops (Mac sleep/wake, mongo restart) and
+  // that the driver does not recover is reopened by this watchdog; if it stays
+  // down past the give-up window the gateway SIGTERMs itself so Docker's
+  // `restart: unless-stopped` starts a fresh process (an unhealthy /readyz
+  // alone never triggers a Docker restart). 2026-11-24 incident.
+  startConnectionWatchdog({
+    isConnected,
+    wasEstablished: wasConnectionEstablished,
+    reopen: reopenDB,
+    onGiveUp: () => { process.kill(process.pid, 'SIGTERM'); },
+    log,
+  });
+
   // Index master repo state files into vectors (non-blocking)
   indexMasterRepo().catch(err => log.warn({ err }, 'Master repo indexing failed — continuing without'));
 
@@ -249,6 +264,7 @@ export async function bootstrap(configPath?: string): Promise<void> {
   startHttpServer(app, async (signal) => {
     log.info('HTTP server drained — stopping background workers...');
     stopMongoReconnect();
+    stopConnectionWatchdog();
     stopScheduler();
     stopHealthAlerts();
     stopSloAlerts();
@@ -262,6 +278,8 @@ export async function bootstrap(configPath?: string): Promise<void> {
     stopDockerVmDiskAlerts();
     stopRepoStalenessAlerts();
     stopPriorityAgingSweep();
+    stopSwarmLivePublisher();
+    stopSwarmActionRelay();
     stopSecurityAnomalyAlerts();
     stopBudgetReconciliation();
     stopWebhookDispatcher();
@@ -435,6 +453,27 @@ export async function bootstrap(configPath?: string): Promise<void> {
     startPriorityAgingSweep();
   } else {
     log.info('Priority aging sweep disabled by PRIORITY_AGING_DISABLED=1');
+  }
+
+  // Swarm live snapshots (swarm/live-publisher.ts) — publishes this host's
+  // swarm_live aggregate to Atlas `swarm_live_snapshots` every ~20s while the
+  // swarm is active, so the hosted dashboard shows /swarm Live read-only
+  // without ever reaching this gateway. Disable with
+  // SWARM_LIVE_PUBLISH_DISABLED=1.
+  if (process.env.SWARM_LIVE_PUBLISH_DISABLED !== '1') {
+    startSwarmLivePublisher();
+  } else {
+    log.info('Swarm live publisher disabled by SWARM_LIVE_PUBLISH_DISABLED=1');
+  }
+
+  // Swarm action relay (swarm/action-relay.ts) — runs operator actions the
+  // hosted dashboard queued in Atlas `swarm_action_requests` for THIS host
+  // (tell / ack / release_claim / stop_swarm), through the audited
+  // swarm_action. Disable with SWARM_RELAY_DISABLED=1.
+  if (process.env.SWARM_RELAY_DISABLED !== '1') {
+    startSwarmActionRelay();
+  } else {
+    log.info('Swarm action relay disabled by SWARM_RELAY_DISABLED=1');
   }
 
   // Security-anomaly alerting — sweeps the hash-chained audit trail every

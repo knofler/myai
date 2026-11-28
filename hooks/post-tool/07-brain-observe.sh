@@ -41,15 +41,19 @@ if [ -z "$HOOK_DIR" ]; then
     echo "07-brain-observe: cannot resolve own directory from \$0 ($0) — W1.1 observation skipped" >&2
     exit 0
 fi
-ROOT="$(cd "$HOOK_DIR/../.." 2>/dev/null && pwd)"
-if [ -z "$ROOT" ]; then
-    echo "07-brain-observe: cannot resolve repo root from $HOOK_DIR — W1.1 observation skipped" >&2
-    exit 0
+_FW_RES="${MYAI_LIB_DIR:-$HOOK_DIR/../../scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+    LIB="$(fw_lib brain.sh 2>/dev/null || true)"
+elif [ -f "$HOOK_DIR/../../scripts/lib/brain.sh" ]; then
+    LIB="$HOOK_DIR/../../scripts/lib/brain.sh"
 fi
-LIB="$ROOT/scripts/lib/brain.sh"
-[ -f "$LIB" ] || exit 0
+[ -n "$LIB" ] && [ -f "$LIB" ] || exit 0
 # shellcheck source=../../scripts/lib/brain.sh
 . "$LIB" 2>/dev/null || exit 0
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 INPUT="$(cat 2>/dev/null)"
 [ -n "$INPUT" ] || exit 0

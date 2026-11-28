@@ -49,6 +49,18 @@ const spec = {
           updatedAt: { type: "string", format: "date-time" },
         },
       },
+      Brain: {
+        type: "object",
+        description:
+          "Optional bring-your-own AI (the `brain` body field of any AI-assisted endpoint). Used for one request only; never stored or logged server-side. Invalid values are ignored and the built-in fallback runs. See .claude/skills/add-brain.",
+        required: ["provider", "key", "model"],
+        properties: {
+          provider: { type: "string", enum: ["anthropic", "openai"] },
+          key: { type: "string", maxLength: 400, writeOnly: true },
+          model: { type: "string", maxLength: 120, example: "claude-haiku-5-5" },
+          baseUrl: { type: "string", format: "uri", description: "provider=openai only; https, public host.", example: "https://api.openai.com/v1" },
+        },
+      },
       Error: {
         type: "object",
         required: ["error"],
@@ -216,6 +228,55 @@ const spec = {
                 },
               },
             },
+          },
+        },
+      },
+    },
+    "/auth/auth0/start": {
+      get: {
+        tags: ["auth"],
+        summary: "Begin Auth0 sign-in (OIDC code + PKCE)",
+        description:
+          "Public. Seals state, nonce and a PKCE verifier in a 10-minute myai_auth0_tx cookie and redirects to the tenant's /authorize. Enabled only when AUTH0_ISSUER, AUTH0_CLIENT_ID, AUTH0_CLIENT_SECRET, AUTH0_ALLOWED_EMAILS and MYAI_ADMIN_SESSION_SECRET are all set (fail closed).",
+        operationId: "auth0Start",
+        parameters: [
+          {
+            name: "next",
+            in: "query",
+            required: false,
+            description: "Same-site relative path to return to after sign-in (anything else becomes /)",
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "302": { description: "Redirect to Auth0 /authorize" },
+          "404": {
+            description: "Auth0 sign-in is not configured on this deployment",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+          "502": {
+            description: "Auth0 OIDC discovery failed",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/auth/callback/auth0": {
+      get: {
+        tags: ["auth"],
+        summary: "Auth0 sign-in callback",
+        description:
+          "Public. Exchanges the code (with the PKCE verifier), verifies the id_token (RS256 via JWKS; iss, aud, exp, nonce, email_verified) and issues the same myai_operator session as password login, but only for emails in AUTH0_ALLOWED_EMAILS. Every failure redirects to /login?error=<code>.",
+        operationId: "auth0Callback",
+        parameters: [
+          { name: "code", in: "query", required: false, schema: { type: "string" } },
+          { name: "state", in: "query", required: false, schema: { type: "string" } },
+          { name: "error", in: "query", required: false, schema: { type: "string" } },
+        ],
+        responses: {
+          "302": {
+            description:
+              "Signed in (redirect to next, sets myai_operator) or refused (redirect to /login?error=auth0_state|auth0_token|auth0_verify|auth0_email_unverified|auth0_not_allowed|auth0_denied|auth0_not_configured|session_unavailable)",
           },
         },
       },

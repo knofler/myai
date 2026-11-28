@@ -1,4 +1,9 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+# Fail-soft: a hook copied into a repo without scripts/lib still runs (default ~/.myai).
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 # Hook: GATEWAY freshness — "up" must also mean "current"
 # Event: SessionStart
@@ -32,9 +37,14 @@ if [ -f /.dockerenv ] || [ -n "$MYAI_IN_CONTAINER" ]; then
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-SCRIPT="$ROOT/scripts/gateway_ensure.sh"
-[ -f "$SCRIPT" ] || SCRIPT="$ROOT/AI/scripts/gateway_ensure.sh"   # managed-repo layout
-[ -x "$SCRIPT" ] || exit 0
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+SCRIPT=""
+if command -v fw_script >/dev/null 2>&1; then
+  SCRIPT="$(fw_script gateway_ensure.sh 2>/dev/null || true)"
+fi
+[ -n "$SCRIPT" ] && [ -x "$SCRIPT" ] || exit 0
 
 # Only the repo that OWNS the compose stack should rebuild it. A managed repo
 # has no runtime/ of its own and must never try.
@@ -44,7 +54,7 @@ grep -q '^  gateway:' "$ROOT/docker-compose.yml" 2>/dev/null || exit 0
 # Detach the whole scan (+ optional background rebuild) so boot never waits on
 # the per-file mtime walk. Output goes to the freshness log; `myai doctor` and
 # the gateway-rebuild log carry the detail.
-FRESHLOG="${MYAI_HOME:-$HOME/.myai}/logs/gateway-freshness.log"
+FRESHLOG="$(myai_state_home)/logs/gateway-freshness.log"
 mkdir -p "$(dirname "$FRESHLOG")" 2>/dev/null
 if [ -n "${MYAI_NO_GATEWAY_REBUILD:-}" ]; then
   ( "$SCRIPT" >>"$FRESHLOG" 2>&1 & ) >/dev/null 2>&1

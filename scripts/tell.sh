@@ -292,10 +292,16 @@ tell() { # [--kind K] <label> [--kind K] <message...>
         # Swarm active + no mail watcher in that session: the hook would show
         # the mail only if it makes another tool call — so ALSO wake it when it
         # goes idle (stops early once the mail is acked).
-        _tell_defer_ping "$label" "$mid" "$to"
+        TELL_DEFER_MAX="${TELL_DEFER_MAX:-${TELL_DEFER_MAX_HOOKED:-1800}}" _tell_defer_ping "$label" "$mid" "$to"
         echo "tell: $label is busy and has NO mail watcher (deaf once idle) — ping deferred until it is idle or the mail is acked" >&2
       else
-        echo "tell: $label is busy — not typed; its mail-live hook shows the mail at its next tool call" >&2
+        # A Claude lane's mail-live hook shows the mail only at its NEXT tool
+        # call. A lane that ends its turn without one goes idle with the mail
+        # unread (2026-11-06: personal sat idle 31 min on mail-7f1d8b73). So
+        # ALWAYS retry the ping once it is idle; the loop stops the moment the
+        # mail is acked, so a lane that did see it via the hook is never typed into.
+        TELL_DEFER_MAX="${TELL_DEFER_MAX:-${TELL_DEFER_MAX_HOOKED:-1800}}" _tell_defer_ping "$label" "$mid" "$to"
+        echo "tell: $label is busy — not typed now; its mail-live hook shows the mail at its next tool call, and a ping is deferred until it is idle (stops once the mail is acked)" >&2
       fi ;;
     5)
       _tell_alert_stranded "$label" "$mid"

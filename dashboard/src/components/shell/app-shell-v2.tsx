@@ -39,10 +39,11 @@ import {
   sectionHref,
   sectionLinksForPathname,
   type NavV2Group,
-  type NavV2Link,
 } from '@/lib/nav-v2';
 import { cn } from '@/lib/utils';
 import { BrandMark } from '@/components/brand-mark';
+import { AccountMenu } from '@/components/shell/account-menu';
+import { SettingsMenu } from '@/components/settings/settings-menu';
 
 const COLLAPSE_KEY = 'myai.shell.v2.collapsed';
 
@@ -107,42 +108,32 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
   const sectionLinks = sectionLinksForPathname(pathname);
   const activeSection = groupIdForPathname(pathname);
 
-  // One rail row, so section rows and their pages render (and collapse into a
-  // tooltip) identically. A section row is current when any of its pages is.
-  function railLink(link: NavV2Link, opts: { section?: NavV2Group; nested?: boolean } = {}) {
-    const active = opts.section ? activeSection === opts.section.id : isActive(pathname, link.href);
-    // An expanded section row is bold, not filled: its current page carries the
-    // highlight, so the rail never shows two selected rows. Collapsed (or a
-    // one-page section) the section row is the only marker, so it keeps it.
-    const expanded = !!opts.section && active && !collapsed && opts.section.links.length > 1;
+  // One rail row per section (the rail is exactly five). A row is current when
+  // the page belongs to its section; it carries aria-current="true" (the
+  // current item in the set), not "page" — on /runs the Swarm row is not
+  // literally the page you are on.
+  function railLink(group: NavV2Group) {
+    const link = { href: sectionHref(group), label: group.label, icon: group.icon };
+    const active = activeSection === group.id;
     const item = (
       <Link
         key={link.href}
         href={link.href}
-        aria-current={active && !opts.section ? 'page' : undefined}
+        aria-current={active ? 'true' : undefined}
         className={cn(
-          'flex items-center gap-3 rounded-[var(--radius)] px-2.5 py-2 text-sm transition-colors',
-          opts.section && 'font-medium',
-          opts.nested && 'py-1.5 pl-9 text-meta',
+          'flex items-center gap-3 rounded-[var(--radius)] px-2.5 py-2 text-sm font-medium transition-colors',
           collapsed && 'justify-center px-0',
-          expanded
-            ? 'font-semibold text-[rgb(var(--text-primary))] hover:bg-[rgb(var(--bg-hover))]'
-            : active
-            ? 'bg-[rgb(var(--accent))]/15 font-medium text-[rgb(var(--text-primary))]'
+          active
+            ? 'bg-[rgb(var(--accent))]/15 text-[rgb(var(--text-primary))]'
             : 'text-[rgb(var(--text-secondary))] hover:bg-[rgb(var(--bg-hover))] hover:text-[rgb(var(--text-primary))]',
         )}
       >
-        {!opts.nested && (
-          <span
-            className={cn(
-              'w-5 shrink-0 text-center font-mono text-base leading-none',
-              active && 'text-[rgb(var(--accent))]',
-            )}
-            aria-hidden="true"
-          >
-            {link.icon}
-          </span>
-        )}
+        <span
+          className={cn('w-5 shrink-0 text-center font-mono text-base leading-none', active && 'text-[rgb(var(--accent))]')}
+          aria-hidden="true"
+        >
+          {link.icon}
+        </span>
         {!collapsed && <span className="min-w-0 truncate">{link.label}</span>}
       </Link>
     );
@@ -162,7 +153,9 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
             whole rail + top bar on every page — WCAG 2.4.1 Bypass Blocks. */}
         <a
           href="#main-content"
-          className="fixed left-2 top-2 z-[100] -translate-y-16 rounded-md bg-[rgb(var(--accent))] px-4 py-2 text-sm font-medium text-[rgb(var(--accent-fg))] transition-transform focus:translate-y-0"
+          // sr-only until focused: a translated-away link still painted in
+          // full-page captures and tall viewports.
+          className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[100] focus:rounded-md focus:bg-[rgb(var(--accent))] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-[rgb(var(--accent-fg))]"
         >
           Skip to main content
         </a>
@@ -196,23 +189,15 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
           </div>
 
           <nav className="nav-scroll flex-1 space-y-3 overflow-x-hidden overflow-y-auto overscroll-contain p-2">
-            {/* Five section rows; the active one expands its pages beneath it
-                (a section with a single page has nothing to expand). Collapsed,
-                the rail is the five glyphs with tooltips. */}
+            {/* Exactly five rows — the redesign's operator jobs. A section's
+                other pages live in the section strip above the page (and, for
+                Settings, its side menu), not under the row: the expanded rail
+                still read as the old 31-link nav. Collapsed, the rail is the
+                five glyphs with tooltips. */}
             <ul className="space-y-0.5">
               {NAV_V2_GROUPS.map((group) => (
-                <li key={group.id} className="space-y-0.5">
-                  {railLink(
-                    { href: sectionHref(group), label: group.label, icon: group.icon },
-                    { section: group },
-                  )}
-                  {!collapsed && activeSection === group.id && group.links.length > 1 && (
-                    <ul aria-label={`${group.label} pages`} className="space-y-0.5 pb-1">
-                      {group.links.map((link) => (
-                        <li key={link.href}>{railLink(link, { nested: true })}</li>
-                      ))}
-                    </ul>
-                  )}
+                <li key={group.id}>
+                  {railLink(group)}
                 </li>
               ))}
             </ul>
@@ -221,8 +206,11 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
 
         {/* ── Content column ──────────────────────────────────────── */}
         <div className={cn('flex min-w-0 flex-1 flex-col', collapsed ? 'md:ml-14' : 'md:ml-60')}>
-          {/* Top bar — sticky, no mobile fixed bar / no --safe-top reserve. */}
-          <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))]/95 px-4 backdrop-blur">
+          {/* Top bar — sticky and OPAQUE. Installed on an iPhone the status bar is translucent
+              (black-translucent + viewport-fit=cover), so the bar pads itself by the safe-area
+              inset: the logo row sits below the Dynamic Island, never under it (operator,
+              10 Nov 2026). Side insets cover landscape. */}
+          <header className="sticky top-0 z-30 flex h-[calc(3.5rem+env(safe-area-inset-top))] items-center gap-3 border-b border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))] pt-[env(safe-area-inset-top)] pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))]">
             {/* The wordmark is the home affordance on mobile, where there is no
                 rail and no hardware ⌘K. */}
             <Link
@@ -234,12 +222,17 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
             </Link>
             {/* Shown on mobile too — a phone with no rail and no breadcrumb gave
                 no indication of where you were. */}
-            <nav aria-label="Breadcrumb" className="min-w-0">
+            {/* The breadcrumb is the ONE item that gives way: it takes what's
+                left and truncates. The action cluster never shrinks — when it
+                could, a long title ("Sign-in & two-factor") squeezed it below
+                its content and pushed the avatar past the edge at 375px with
+                CI's wider fonts (release #676). */}
+            <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
               <span className="block truncate text-sm font-semibold text-[rgb(var(--text-primary))]">
                 {breadcrumb(pathname)}
               </span>
             </nav>
-            <div className="ml-auto flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 onClick={openCommandPalette}
@@ -265,22 +258,38 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
                 Tour
               </Link>
               <NotificationBell />
-              <TenantSwitcher />
-              <ThemeToggle />
+              {/* Below lg the account chip (name + Sign out) and the theme
+                  toggle live in the avatar menu — inline, a long account name
+                  made the top bar ~506px wide and the whole page scroll
+                  sideways (body 719px at 390, 1103px at 900). From lg the chip
+                  is capped so the name truncates instead of pushing. */}
+              <div className="hidden min-w-0 items-center gap-2 lg:flex">
+                <div className="min-w-0 max-w-56">
+                  <TenantSwitcher />
+                </div>
+                <div className="shrink-0">
+                  <ThemeToggle />
+                </div>
+              </div>
+              <AccountMenu className="lg:hidden" />
             </div>
           </header>
 
-          {/* ── Mobile section strip (below md) ──────────────────────────
-              A bar slot lands on its section's first page only, so the strip
-              lists the active section's pages (Today: Status, Notifications;
-              Swarm: Fleet, Runs, Logs; Work: Projects, Apps; Brain and
-              Settings: every page) — without it those routes have no phone
-              affordance. aria-label is "Section", not "Primary": the bottom
-              bar owns the Primary landmark. */}
+          {/* ── Section strip (every width) ──────────────────────────────
+              The rail and the bottom bar land on a section's first page only,
+              so the strip lists the active section's pages (Today: Status,
+              Notifications; Swarm: Fleet, Runs, Logs; Work: Projects, Apps;
+              Brain and Settings: every page) — the one affordance those routes
+              have now the rail is five rows. aria-label is "Section", not
+              "Primary": the rail and bottom bar own the Primary landmark. */}
           {sectionLinks.length > 0 && (
             <nav
               aria-label="Section"
-              className="nav-scroll sticky top-14 z-20 flex gap-1 overflow-x-auto overscroll-x-contain border-b border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))]/95 px-4 py-1.5 backdrop-blur md:hidden"
+              className={cn(
+                'nav-scroll sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-20 flex gap-1 overflow-x-auto overscroll-x-contain border-b border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))] py-1.5 pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))]',
+                // From lg, Settings' side menu lists the same links.
+                activeSection === 'settings' && 'lg:hidden',
+              )}
             >
               {sectionLinks.map((link) => {
                 const active = isActive(pathname, link.href);
@@ -303,8 +312,17 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
             </nav>
           )}
 
-          <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 overflow-x-hidden p-4 pb-24 md:p-8 md:pb-8">
-            {children}
+          <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 overflow-x-hidden p-4 pb-[calc(7.5rem+env(safe-area-inset-bottom))] pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] md:p-8 md:pb-8">
+            {activeSection === 'settings' ? (
+              // Side menu from lg up; below that the section strip lists the
+              // same links (at 900px rail + menu left the page too narrow).
+              <div className="lg:flex lg:items-start lg:gap-8">
+                <SettingsMenu className="hidden w-52 shrink-0 lg:flex" />
+                <div className="min-w-0 flex-1">{children}</div>
+              </div>
+            ) : (
+              children
+            )}
           </main>
         </div>
 
@@ -315,7 +333,7 @@ export function AppShellV2({ children }: { children: React.ReactNode }) {
             bar. Teal on a slot = "you are here" (state), never "tap me". */}
         <nav
           aria-label="Primary"
-          className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+          className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-canvas))]/95 pb-[calc(env(safe-area-inset-bottom)+0.25rem)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] backdrop-blur md:hidden"
         >
           {MOBILE_BAR.map((slot) => {
             if (slot.id === 'action') {

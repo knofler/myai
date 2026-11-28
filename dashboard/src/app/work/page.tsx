@@ -1,11 +1,11 @@
 // /work — everything that will run, is running, or just ran.
-// Rebuilt as a Linear-style priority queue (task-da118c3d): Up Next / Running /
-// Needs You render as dense IssueList rows (priority chip + title + repo + age
-// + category tags), not bordered tables. Merges the old /tasks, /schedule,
-// /plan and /orchestration pages into one tabbed destination — the remaining
-// ops tabs (Scheduled Runs, Recurring, 10-Day Plans, Dead Letter, Runner
-// Leases, Blockers) keep their table presentation. The active tab lives in
-// ?tab= so old URLs redirect cleanly.
+// Three tabs (dashboard redesign phase 5, operator GO 2026-10-21): Queue
+// (pending list + a "Stuck — and why" rail + schedule summary), Schedule
+// (scheduled runs, recurring tasks, 10-day plans) and Stuck (plain-language
+// cards with the one action that unblocks each). The nine older tab bodies
+// render inside collapsible sections of those three, so every table kept its
+// home, and every old ?tab= id still resolves (lib/work-tabs.ts) — saved
+// views, Today's links and bookmarks land where they used to point.
 
 import Link from 'next/link';
 import { connectDB, Task, Schedule, RecurringTask, PlanDay, BudgetUsage, RunnerLease, RunnerLeaseHistory, SavedView } from '@/lib/db';
@@ -19,7 +19,11 @@ import { PriorityBadge, ModelBadge, TaskStatusBadge, RunStatusBadge, PlanStatusB
 import { Card, StatCard, EmptyState } from '@/components/ui/card';
 import { DataTable, type DataRow } from '@/components/ui/data-table';
 import { IssueList, Tag, type IssueRow } from '@/components/ui/issue-list';
-import { TabBar, resolveTab } from '@/components/ui/tabs';
+import { TabBar } from '@/components/ui/tabs';
+import { SectionHead } from '@/components/ui/section-head';
+import { StuckActions } from '@/components/work/stuck-actions';
+import { resolveWorkTab, orderedSections } from '@/lib/work-tabs';
+import { explainStuck, type StuckAction } from '@/lib/stuck-reasons';
 import { RepoChips, type RepoChip } from '@/components/ui/repo-chips';
 import { LaneChips, type LaneChip } from '@/components/ui/lane-chips';
 import { PageHeader } from '@/components/page-header';
@@ -822,6 +826,164 @@ async function OrchestrationTab({ routing, repo, priority, agent }: { routing: R
   );
 }
 
+/* ── Phase 5: Queue · Schedule · Stuck ──────────────────────── */
+
+/** One section of a tab — the old tab bodies live here, so no table lost its
+ *  home when nine tabs became three. Only an OPEN section renders (and queries)
+ *  its body; a closed one is a link that opens it via ?section=, so the extra
+ *  tables never cost the page weight the speed plan removed (2026-10-04). The
+ *  requested section (old ?tab= id or ?section=) renders open and first. */
+function WorkSectionBox({ id, title, count, open, href, children }: { id: string; title: string; count?: number; open: boolean; href: string; children: React.ReactNode }) {
+  const badge = count != null && count > 0 && (
+    <span className="rounded-full bg-[rgb(var(--bg-hover))] px-2 py-0.5 text-label font-semibold text-[rgb(var(--text-secondary))]">{count}</span>
+  );
+  if (!open) {
+    return (
+      <Link
+        id={id}
+        href={`${href}#${id}`}
+        className="flex min-h-tap items-center gap-2 rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] px-4 text-body font-semibold text-[rgb(var(--text-primary))] hover:bg-[rgb(var(--bg-hover))]"
+      >
+        <span aria-hidden="true" className="text-[rgb(var(--text-muted))]">›</span>
+        {title}
+        {badge}
+      </Link>
+    );
+  }
+  return (
+    <section id={id} aria-label={title} className="scroll-mt-24 flex flex-col gap-3">
+      <h2 className="flex items-center gap-2 text-body font-semibold text-[rgb(var(--text-primary))]">
+        {title}
+        {badge}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+/** /work URL for a tab section, keeping the active filters. */
+function sectionHref(tab: string, section: string, p: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams({ tab, section });
+  for (const [k, v] of Object.entries(p)) if (v) qs.set(k, v);
+  return `/work?${qs.toString()}`;
+}
+
+interface StuckCardData {
+  key: string;
+  repo: string;
+  since?: Date;
+  sinceLabel?: string;
+  title: string;
+  why: string;
+  taskId?: string;
+  action?: StuckAction;
+  alt?: StuckAction;
+  href?: string;
+  hrefLabel?: string;
+}
+
+/** Everything stuck, as plain-language cards: tasks out of retries, blocked
+ *  tasks, agent work waiting on your review (one card per repo — "52 review
+ *  tasks wait on you" is one decision, not 52), and open user-owed blockers. */
+async function loadStuck(tenantId: string, f: Record<string, unknown>): Promise<StuckCardData[]> {
+  const tf = tenantFilter(tenantId);
+  const [dead, blocked, reviewByRepo, blockers] = await Promise.all([
+    Task.find({ ...tf, ...f, status: 'dead_letter' }).sort({ deadLetteredAt: -1 }).limit(30).lean() as unknown as Promise<TaskDoc[]>,
+    Task.find({ ...tf, ...f, status: 'blocked' }).sort({ updatedAt: -1 }).limit(30).lean() as unknown as Promise<TaskDoc[]>,
+    Task.aggregate([
+      { $match: { ...tf, ...f, status: 'review' } },
+      { $group: { _id: '$repo', count: { $sum: 1 }, oldest: { $min: '$updatedAt' } } },
+      { $sort: { count: -1 } },
+    ]) as Promise<Array<{ _id: string; count: number; oldest?: Date }>>,
+    readUserBlockers(),
+  ]);
+  // Order = what one tap can unblock first: failed and blocked tasks, then
+  // blockers you own, then the review backlog (one card per repo).
+  const cards: StuckCardData[] = [];
+  for (const t of [...dead, ...blocked]) {
+    const reason = explainStuck(t);
+    cards.push({
+      key: t.taskId,
+      repo: t.repo,
+      since: t.deadLetteredAt ?? t.updatedAt,
+      title: t.title,
+      why: reason.why,
+      taskId: t.taskId,
+      action: reason.action,
+      alt: reason.alt,
+    });
+  }
+  for (const b of blockers.filter((x) => x.status === 'open')) {
+    cards.push({
+      key: `blocker:${b.repo}:${b.blocker}`,
+      repo: b.repo,
+      title: b.blocker,
+      why: b.notes ? `Waiting on you: ${b.notes}` : 'Waiting on you — the agent can’t continue until this is done.',
+      href: '/work?tab=stuck&section=blockers#blockers',
+      hrefLabel: 'Details',
+    });
+  }
+  for (const r of reviewByRepo) {
+    if (!r._id) continue;
+    cards.push({
+      key: `review:${r._id}`,
+      repo: r._id,
+      since: r.oldest,
+      sinceLabel: 'waiting since',
+      title: `${plural(r.count, 'finished task')} ${verb(r.count, 'waits', 'wait')} on your review`,
+      why: 'Agents finished these and opened PRs or left results. Nothing else runs for them until you review, merge or archive.',
+      href: `/work?tab=stuck&section=review&repo=${encodeURIComponent(r._id)}#review`,
+      hrefLabel: 'Review',
+    });
+  }
+  return cards;
+}
+
+function StuckCard({ c }: { c: StuckCardData }) {
+  return (
+    <li className="flex flex-col gap-2 rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-4">
+      <p className="text-label text-[rgb(var(--text-muted))]">
+        <span className="font-mono">{c.repo}</span>
+        {c.since && <> · {c.sinceLabel ?? 'stuck since'} {fmtSydney(c.since)}</>}
+      </p>
+      <p className="text-body font-semibold leading-snug text-[rgb(var(--text-primary))]">{c.title}</p>
+      <p className="text-meta leading-relaxed text-[rgb(var(--text-secondary))]">
+        <span className="font-medium text-[rgb(var(--warn))]">Why: </span>
+        {c.why}
+      </p>
+      {c.taskId && c.action && c.alt ? (
+        <StuckActions taskId={c.taskId} action={c.action} alt={c.alt} title={c.title} />
+      ) : c.href ? (
+        <div>
+          <Link
+            href={c.href}
+            className="inline-flex min-h-tap items-center justify-center rounded-[var(--radius)] bg-[rgb(var(--accent))] px-3 text-meta font-semibold text-[rgb(var(--accent-fg))] hover:opacity-90"
+          >
+            {c.hrefLabel}
+          </Link>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function ScheduleSummary({ schedules, recurring, planOpen, planDone }: { schedules: number; recurring: number; planOpen: number; planDone: number }) {
+  const row = (label: string, n: number, href: string) => (
+    <Link href={href} className="flex min-h-tap items-center justify-between gap-3 px-4 text-meta text-[rgb(var(--text-primary))] hover:bg-[rgb(var(--bg-hover))]">
+      <span>{label}</span>
+      <span className="font-mono text-[rgb(var(--text-secondary))]">{n}</span>
+    </Link>
+  );
+  return (
+    <div className="divide-y divide-[rgb(var(--border-subtle))] rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))]">
+      {row('Scheduled runs (on)', schedules, '/work?tab=schedule&section=runs')}
+      {row('Recurring tasks (on)', recurring, '/work?tab=schedule&section=recurring')}
+      {row('Plan days still to run', planOpen, '/work?tab=schedule&section=plans')}
+      {row('Plan days done', planDone, '/work?tab=schedule&section=plans')}
+    </div>
+  );
+}
+
 /* ── Page ───────────────────────────────────────────────────── */
 
 /** The one-line answer (DESIGN_LANGUAGE §5.1) — what is queued, running and
@@ -865,7 +1027,7 @@ function workSummary(
   return s;
 }
 
-export default async function WorkPage({ searchParams }: { searchParams: Promise<{ tab?: string; repo?: string; lane?: string; priority?: string; agent?: string; view?: string }> }) {
+export default async function WorkPage({ searchParams }: { searchParams: Promise<{ tab?: string; section?: string; repo?: string; lane?: string; priority?: string; agent?: string; view?: string }> }) {
   const sp = await searchParams;
 
   await connectDB();
@@ -911,13 +1073,14 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
   // counts stay repo-only — those collections have no priority/agent axis).
   const taskF = { ...rf, ...priorityFilter(priority), ...agentFilter(agent) };
 
-  const [pendingCount, reviewCount, workingCount, scheduleCount, recurringCount, planCount, deadLetterCount, leaseCount, routing, blockers, laneCountRows, viewer] = await Promise.all([
+  const [pendingCount, reviewCount, workingCount, scheduleCount, recurringCount, planCount, planOpenCount, deadLetterCount, leaseCount, routing, blockers, laneCountRows, viewer] = await Promise.all([
     Task.countDocuments({ ...tf, ...taskF, status: 'pending' }) as Promise<number>,
     Task.countDocuments({ ...tf, ...taskF, status: 'review' }) as Promise<number>,
     Task.countDocuments({ ...tf, ...taskF, status: 'working' }) as Promise<number>,
     Schedule.countDocuments({ ...tf, ...rf, enabled: true }) as Promise<number>,
     RecurringTask.countDocuments({ ...tf, ...rf, enabled: true }) as Promise<number>,
     PlanDay.countDocuments({ ...tf, ...rf }) as Promise<number>,
+    PlanDay.countDocuments({ ...tf, ...rf, status: { $ne: 'done' } }) as Promise<number>,
     Task.countDocuments({ ...tf, ...taskF, status: 'dead_letter' }) as Promise<number>,
     RunnerLease.countDocuments({ ...tf }) as Promise<number>,
     fetchRoutingConfig(),
@@ -942,19 +1105,45 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
     .map((r) => ({ lane: r._id, count: r.count }))
     .sort((a, b) => (a.lane === 'claude' ? -1 : 1));
 
+  // Three tabs (phase 5). The nine old ids still resolve — see lib/work-tabs.ts.
+  const route = resolveWorkTab(requested, sp.section);
+  const tab = route.tab;
+  const sections = orderedSections(route);
+  const stuck = await loadStuck(tenantId, taskF);
   const tabs = [
-    { id: 'queue', label: 'Up Next', count: pendingCount },
-    { id: 'orchestration', label: 'Running', count: workingCount },
-    { id: 'review', label: 'Needs You', count: reviewCount },
-    { id: 'schedules', label: 'Scheduled Runs', count: scheduleCount },
-    { id: 'recurring', label: 'Recurring', count: recurringCount },
-    { id: 'plans', label: '10-Day Plans', count: planCount },
-    { id: 'deadletter', label: 'Dead Letter', count: deadLetterCount },
-    { id: 'leases', label: 'Runner Leases', count: leaseCount },
-    { id: 'blockers', label: 'Blockers', count: openBlockerCount },
+    { id: 'queue', label: 'Queue', count: pendingCount },
+    { id: 'schedule', label: 'Schedule', count: scheduleCount + recurringCount + planOpenCount },
+    { id: 'stuck', label: 'Stuck', count: stuck.length },
   ];
-  const tab = resolveTab(tabs, requested);
   const fable = routing?.fableWindow;
+  const stuckCards =
+    stuck.length === 0 ? (
+      <EmptyState key="cards">Nothing is stuck. Tasks that run out of retries, get blocked or wait on your review show up here.</EmptyState>
+    ) : (
+      <ul key="cards" className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {stuck.map((c) => <StuckCard key={c.key} c={c} />)}
+      </ul>
+    );
+  const stuckSections = (
+    <div key="sections" className="flex flex-col gap-4">
+      {sections.map((s) =>
+        s === 'review' ? (
+          <WorkSectionBox key={s} id="review" title="Waiting on your review — every task" count={reviewCount} open={route.section === 'review'} href={sectionHref('stuck', 'review', { repo, priority, agent, lane })}>
+            <LaneChips lanes={laneChips} active={lane} tab="stuck" repo={repo} extra={{ priority, agent, section: 'review' }} />
+            <ReviewTab repo={repo} lane={lane} priority={priority} agent={agent} />
+          </WorkSectionBox>
+        ) : s === 'retries' ? (
+          <WorkSectionBox key={s} id="retries" title="Out of retries — full table" count={deadLetterCount} open={route.section === 'retries'} href={sectionHref('stuck', 'retries', { repo, priority, agent })}>
+            <DeadLetterTab repo={repo} priority={priority} agent={agent} />
+          </WorkSectionBox>
+        ) : (
+          <WorkSectionBox key={s} id="blockers" title="Blockers you own" count={openBlockerCount} open={route.section === 'blockers'} href={sectionHref('stuck', 'blockers', {})}>
+            <BlockersTab />
+          </WorkSectionBox>
+        ),
+      )}
+    </div>
+  );
 
   return (
     <div className="max-w-7xl mx-auto">
@@ -975,31 +1164,77 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
       <BillingBanner />
       <SpendAlertBanner />
 
-      {/* Phone: the mockup's three tabs (Up Next / Running / Needs You); the six ops tabs fold into More. */}
-      <TabBar base="/work" tabs={tabs} active={tab} params={{ repo, priority, agent }} primary={3} />
+      <TabBar base="/work" tabs={tabs} active={tab} params={{ repo, priority, agent }} />
 
-      <RepoChips repos={repoChips} active={repo} tab={tab} extra={{ priority, agent }} />
-      {tab === 'review' && <LaneChips lanes={laneChips} active={lane} tab={tab} repo={repo} extra={{ priority, agent }} />}
+      {tab !== 'schedule' && <RepoChips repos={repoChips} active={repo} tab={tab} extra={{ priority, agent }} />}
       {/* Saved views are a desktop power feature — on a phone they are noise
           between the tabs and the list (operator, 2026-09-18: "less info"). */}
       <div className="hidden md:block">
         <SavedViewsBar
           views={myViews.map((v) => ({ viewId: v.viewId, name: v.name, filters: sanitizeFilters(v.filters) }))}
-          current={{ tab: tab === 'queue' ? undefined : tab, status: TAB_STATUS[tab], repo, priority, agent, lane }}
+          current={{ tab: tab === 'queue' ? undefined : tab, status: TAB_STATUS[requested ?? ''], repo, priority, agent, lane }}
           activeViewId={savedView ? requestedViewId : undefined}
         />
       </div>
 
       <div className="mt-6">
-        {tab === 'queue' && <QueueTab routing={routing} repo={repo} priority={priority} agent={agent} />}
-        {tab === 'review' && <ReviewTab repo={repo} lane={lane} priority={priority} agent={agent} />}
-        {tab === 'schedules' && <SchedulesTab tenantId={tenantId} repo={repo} />}
-        {tab === 'recurring' && <RecurringTab tenantId={tenantId} repo={repo} />}
-        {tab === 'plans' && <PlansTab tenantId={tenantId} repo={repo} />}
-        {tab === 'orchestration' && <OrchestrationTab routing={routing} repo={repo} priority={priority} agent={agent} />}
-        {tab === 'deadletter' && <DeadLetterTab repo={repo} priority={priority} agent={agent} />}
-        {tab === 'leases' && <LeasesTab tenantId={tenantId} />}
-        {tab === 'blockers' && <BlockersTab />}
+        {tab === 'queue' && (
+          <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
+            <div className="flex min-w-0 flex-1 flex-col gap-4">
+              {sections.map((s) =>
+                s === 'pending' ? (
+                  <QueueTab key={s} routing={routing} repo={repo} priority={priority} agent={agent} />
+                ) : s === 'running' ? (
+                  <WorkSectionBox key={s} id="running" title="Running now and recent runs" count={workingCount} open={route.section === 'running'} href={sectionHref('queue', 'running', { repo, priority, agent })}>
+                    <OrchestrationTab routing={routing} repo={repo} priority={priority} agent={agent} />
+                  </WorkSectionBox>
+                ) : (
+                  <WorkSectionBox key={s} id="runners" title="Runner slots" count={leaseCount} open={route.section === 'runners'} href={sectionHref('queue', 'runners', { repo, priority, agent })}>
+                    <LeasesTab tenantId={tenantId} />
+                  </WorkSectionBox>
+                ),
+              )}
+            </div>
+            <aside aria-label="Stuck and schedule" className="flex flex-col gap-3 lg:w-80 lg:shrink-0">
+              <SectionHead title="Stuck — and why" count={stuck.length} tone={stuck.length > 0 ? 'warn' : undefined} href={stuck.length > 3 ? '/work?tab=stuck' : undefined} linkLabel={`All ${stuck.length} ›`} />
+              {stuck.length === 0 ? (
+                <p className="text-meta text-[rgb(var(--text-muted))]">Nothing is stuck.</p>
+              ) : (
+                <ul className="flex flex-col gap-3">
+                  {stuck.slice(0, 3).map((c) => <StuckCard key={c.key} c={c} />)}
+                </ul>
+              )}
+              <SectionHead title="Schedule" href="/work?tab=schedule" linkLabel="Open ›" />
+              <ScheduleSummary schedules={scheduleCount} recurring={recurringCount} planOpen={planOpenCount} planDone={planCount - planOpenCount} />
+            </aside>
+          </div>
+        )}
+        {tab === 'schedule' && (
+          <div className="flex flex-col gap-4">
+            <RepoChips repos={repoChips} active={repo} tab={tab} extra={{ priority, agent }} />
+            {sections.map((s) => (
+              <WorkSectionBox
+                key={s}
+                id={s}
+                title={s === 'runs' ? 'Scheduled runs' : s === 'recurring' ? 'Recurring tasks' : '10-day plans'}
+                count={s === 'runs' ? scheduleCount : s === 'recurring' ? recurringCount : planOpenCount}
+                open={route.section ? route.section === s : s === 'runs'}
+                href={sectionHref('schedule', s, { repo })}
+              >
+                {s === 'runs' && <SchedulesTab tenantId={tenantId} repo={repo} />}
+                {s === 'recurring' && <RecurringTab tenantId={tenantId} repo={repo} />}
+                {s === 'plans' && <PlansTab tenantId={tenantId} repo={repo} />}
+              </WorkSectionBox>
+            ))}
+          </div>
+        )}
+        {tab === 'stuck' && (
+          // A requested section (an old ?tab= link, e.g. Today's "Runner reviews")
+          // is what the operator came for, so it renders above the cards.
+          <div className="flex flex-col gap-6">
+            {route.section ? [stuckSections, stuckCards] : [stuckCards, stuckSections]}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -110,10 +110,17 @@ import { assertDeclaredCapability, assertToolCapability, assertToolVisibility, a
 import { verdictFor, tenantRepos, EntitlementError } from '../core/entitlements.js';
 import { loadEntitlementSnapshot } from '../core/entitlement-service.js';
 import { auditActorFromCtx } from '../core/audit-log.js';
+import { getWorkstream, listWorkstreams, touchWorkstream, upsertWorkstream } from '../workstreams/store.js';
+import { captureToolCall } from '../workstreams/capture.js';
+import type { CaptureEvent, UpsertInput, WorkstreamStage } from '../workstreams/logic.js';
+import { isOperatorKind, notifyOperator, OPERATOR_KINDS } from '../notifications/operator.js';
+import { getPlanDoc, listPlanDocs, syncPlanFiles, upsertPlanDoc, type PlanDocInput, type SyncInput } from '../plans/store.js';
+import type { PlanKind } from '../plans/logic.js';
 import { trashTask, restoreTask, trashPlanDays, restorePlan, listTrash } from '../core/trash-bin.js';
 import {
   brainBlame, brainExplore, brainInit, brainStatus, brainCheckout, brainDiff, brainLog, brainPop, brainRevert, brainStash,
   ideaBranch, isBrainRepo, observeAppend, pinAtom, resolveBrainDir, sessionMerge, sessionStart, unpinAtom, writeAtom,
+  brainRemoteUrl, brainTransport, delegatedNote,
 } from '../core/brain.js';
 import type { AtomKind, BrainSection } from '../core/brain.js';
 import { brainDelta, brainEnvFor, brainLookup, brainMainSha, brainManifest, distillAfterMergeWithDedup, headlineFor, reconcileMain, writeLastAnchor } from '../core/distill.js';
@@ -284,6 +291,7 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'], description: 'Priority (default P2)' },
         assignedAgent: { type: 'string', description: 'Specialist agent to assign (optional)' },
         recommendedModel: { type: 'string', description: 'Recommended model for this task, e.g. claude-fable-5, claude-sonnet-4-6 (optional)' },
+        jobClass: { type: 'string', description: 'Doorway API lane job class (review|audit|writer|digest|overflow). Set → the runner bills the API-credit pool under this class (API_CREDIT_JOB_CLASS). Optional.' },
         recommendedModelPreference: { type: 'boolean', description: 'true: recommendedModel is a demotable PREFERENCE (e.g. backlog/queue_topup auto-seeding) the runner policy may demote to the free local tier for mechanical docs/summarize/triage work. Omit/false: an absolute pin, always honored (default, unchanged behavior) — task-972913b7.' },
         source: { type: 'string', enum: ['manual', 'connect-hub', 'auto-detected', 'scheduler', 'telegram'], description: 'Where it originated (default: manual)' },
         sourceId: { type: 'string', description: 'External ref ID (e.g. bug-123)' },
@@ -305,6 +313,7 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
         assignedAgent: { type: 'string' },
         recommendedModel: { type: 'string' },
+        jobClass: { type: 'string', description: 'See tasks_create. Empty string clears it.' },
         recommendedModelPreference: { type: 'boolean', description: 'See tasks_create — true marks recommendedModel demotable, not an absolute pin.' },
         prUrl: { type: 'string' },
         notes: { type: 'string' },
@@ -312,7 +321,7 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         routedProfile: { type: 'string', description: 'Router audit trail: the capacity pool the runner actually routed this task to (e.g. claude-work, claude-fable), stamped at claim time' },
         routedModel: { type: 'string', description: 'Router audit trail: the model the runner actually routed this task to (e.g. claude-sonnet-5, claude-opus-4-8), stamped at claim time' },
         routedComplexity: { type: 'string', description: 'Router audit trail: the route_complexity classification (trivial|standard|complex) used for this task, stamped at claim time' },
-        executionLane: { type: 'string', enum: ['claude', 'agentic-fallback'], description: 'Which backend actually executed this run — the normal Claude CLI chain, or the non-Claude agentic FALLBACK lane (DeepSeek/Kimi, scripts/lib/openai_agent.py). Stamped by the runner at review close-off, once settled.' },
+        executionLane: { type: 'string', enum: ['claude', 'agentic-fallback', 'api-credit'], description: 'Which backend actually executed this run — the normal Claude CLI chain, the non-Claude agentic FALLBACK lane (DeepSeek/Kimi, scripts/lib/openai_agent.py), or the API-credit doorway lane (API_CREDIT_JOB_CLASS job classes). Stamped by the runner at review close-off, once settled.' },
         executionProvider: { type: 'string', description: 'Vendor label for executionLane (e.g. anthropic, deepseek, kimi), stamped alongside executionLane.' },
         workType: { type: 'string', enum: ['agentic-interactive', 'agentic-autonomous', 'frontend', 'backend', 'docs', 'chat', 'research', 'code-review', 'architecture', 'database', 'security', 'data-embeddings', 'summarize-extract'], description: 'Work-type routing stamp: the declared work-type hint (plan/MULTI_PROVIDER_ORCHESTRATION.md §3) this task was routed under, stamped at claim time.' },
         workTypeTier: { type: 'string', description: 'Work-type routing stamp: the primary tier WORK_TYPE_TIER_MAP resolved workType to (e.g. standard, budget, premium), stamped at claim time.' },
@@ -948,6 +957,130 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         thresholdMinutes: { type: 'number', description: 'Liveness threshold in minutes (default 25) — a lane\'s heartbeat older than this reads "down" instead of "connected".' },
       },
     },
+  },
+  // ── WORKSTREAMS (the myAI app's main screen — one card per piece of work) ──
+  {
+    name: 'workstream_upsert',
+    description: 'Set a workstream\'s card — the plain-language status of one piece of work the operator follows (any repo/lane/plan/runner job). Pass streamId to target one (creates it when title is also given), or title (+repo/refs) to match-or-create. Card text (statusLine/nextStep) must be plain words for a human: PR numbers, hashes, test counts and tool names are stripped into the Details log — put technical notes in `detail`. Listing waitingOnOperator questions moves the stream to "waiting" (shown in the app\'s pinned "Waiting on you" strip). Stages: idea, planning, waiting, in-progress, checking, done, paused, blocked. Tenant-scoped, audited (workstream.upsert).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        streamId: { type: 'string', description: 'Existing stream id (from workstream_list/get or a previous upsert).' },
+        title: { type: 'string', description: 'What the work is, in plain words (required to create).' },
+        repo: { type: 'string' },
+        ownerLane: { type: 'string', description: 'The lane, agent or runner that owns it.' },
+        stage: { type: 'string', enum: ['idea', 'planning', 'waiting', 'in-progress', 'checking', 'done', 'paused', 'blocked'] },
+        progress: { type: 'string', description: 'Optional, e.g. "phase 2 of 5".' },
+        statusLine: { type: 'string', description: 'One or two plain sentences: what changed and what it means for the operator.' },
+        nextStep: { type: 'string', description: 'The single next step (and who it waits on, if not a lane).' },
+        waitingOnOperator: {
+          type: 'array',
+          description: 'Open questions only the operator can answer. Replaces the list; [] clears it.',
+          items: { type: 'object', properties: { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, recommended: { type: 'string' } }, required: ['question'] },
+        },
+        links: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, url: { type: 'string' }, localPath: { type: 'string' } }, required: ['label'] } },
+        refs: { type: 'array', items: { type: 'string' }, description: 'Ids that belong to this stream (session, plan, task, swarm) so auto-capture lands here.' },
+        detail: { type: 'string', description: 'Technical note for the Details log (PRs, commits, test counts). Never shown on the card.' },
+      },
+    },
+  },
+  {
+    name: 'workstream_touch',
+    description: 'Auto-capture: report a raw work event (session start, plan/jam brief, runner claim or result, swarm child, cron fire, new skill, wrap up) and let the gateway put it on the right workstream — matched by streamId, then by a ref it already owns, then by repo + a similar title (never a duplicate) — or create one. A template writer turns the event into the card\'s plain sentence; `raw` goes to the Details log. Hooks and gateway tools call this; lanes rarely need to. Tenant-scoped, audited (workstream.touch).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', enum: ['session-start', 'plan', 'jam', 'task-queued', 'task-claimed', 'task-result', 'swarm-child', 'cron', 'skill', 'wrap-up'] },
+        title: { type: 'string', description: 'The work as the source names it (first prompt, plan title, task title).' },
+        repo: { type: 'string' },
+        lane: { type: 'string' },
+        streamId: { type: 'string' },
+        refs: { type: 'array', items: { type: 'string' } },
+        outcome: { type: 'string', enum: ['started', 'done', 'failed', 'blocked', 'review'] },
+        raw: { type: 'string', description: 'Technical text the source produced (task result, wrap summary) — Details only.' },
+        next: { type: 'string' },
+        progress: { type: 'string' },
+        attachOnly: { type: 'boolean', description: 'Only land on a stream that already exists (matched by id/ref/title); never create one — e.g. a "wrap up" or a follow-up prompt.' },
+      },
+      required: ['source', 'title'],
+    },
+  },
+  {
+    name: 'workstream_list',
+    description: 'The operator\'s workstreams as cards (plain status, next step, stage, waiting-on-you questions, last 3 timeline entries; no Details), newest first, plus the total count of open waiting-on-you questions. By default hides streams finished more than 30 days ago (they live in the Done filter: stage=done or includeDone). Tenant-scoped, read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: { type: 'string', enum: ['idea', 'planning', 'waiting', 'in-progress', 'checking', 'done', 'paused', 'blocked'] },
+        repo: { type: 'string' },
+        includeDone: { type: 'boolean' },
+        limit: { type: 'number', description: 'Default 100, max 300.' },
+      },
+    },
+  },
+  {
+    name: 'workstream_get',
+    description: 'One workstream in full: the card, the plain timeline (last 20 stage changes/updates), the technical Details log (last 50), links and the ids it owns. Tenant-scoped, read-only.',
+    inputSchema: { type: 'object', properties: { streamId: { type: 'string' } }, required: ['streamId'] },
+  },
+  // ── PLANS (the myAI app's Plans pages — plan, mock, jam, brief, routine docs) ──
+  {
+    name: 'plan_doc_upsert',
+    description: 'Set a plan document in the myAI app\'s Plans pages: a plan, design mock, jam, brief or routine — markdown (mermaid fences allowed) or a self-contained HTML page — with its phase tracker (done/doing/next/later), a mock\'s decision (awaiting/picked/built + the operator\'s picks), links and the workstream it belongs to. Pass planId to target one (from plan_doc_list), or title (+repo) to create. Fields you set are kept over later file syncs; setting `body` makes the plan app-owned (its file no longer overwrites it). Not the 10-day plan days — that is plan_set. Tenant-scoped, audited (plan_doc.upsert).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planId: { type: 'string' },
+        title: { type: 'string', description: 'Required to create.' },
+        product: { type: 'string', description: 'Index category, e.g. "Cairn", "myAI", "Fleet Sim". Defaults to the repo label.' },
+        repo: { type: 'string' },
+        ownerLane: { type: 'string' },
+        kind: { type: 'string', enum: ['plan', 'mock', 'jam', 'brief', 'routine'] },
+        format: { type: 'string', enum: ['md', 'html'] },
+        summary: { type: 'string', description: 'One plain line shown under the title.' },
+        body: { type: 'string', description: 'Markdown or a self-contained HTML page (max 700k characters).' },
+        phases: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['done', 'doing', 'next', 'later'] }, note: { type: 'string' } }, required: ['name', 'status'] }, description: 'Replaces the tracker.' },
+        decision: { type: 'object', properties: { state: { type: 'string', enum: ['awaiting', 'picked', 'built'] }, picks: { type: 'string' }, pickedAt: { type: 'string' }, note: { type: 'string' } }, required: ['state'], description: 'A mock\'s decision; null clears it.' },
+        links: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, url: { type: 'string' }, localPath: { type: 'string' } }, required: ['label'] } },
+        workstreamId: { type: 'string', description: 'The workstream this plan drives ("" unlinks).' },
+        archived: { type: 'boolean' },
+        note: { type: 'string', description: 'Plain line for the plan\'s history.' },
+      },
+    },
+  },
+  {
+    name: 'plan_doc_sync',
+    description: 'Import one repo\'s plan files into the Plans pages (scripts/plans_sync.sh calls this). Send the manifest first — files: [{path, hash}] with hash = first 16 hex chars of the file\'s sha256 — and the reply lists in `need` the paths whose body to send in a second call. Idempotent by path + hash; app-owned plans are skipped; with complete:true a plan whose file is gone is archived, never deleted. Kind comes from the path (…mock….html → mock, jam/ → jam, briefs/ → brief, *runbook* → routine). Tenant-scoped, audited (plan_doc.sync).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, hash: { type: 'string' }, body: { type: 'string' } }, required: ['path', 'hash'] } },
+        complete: { type: 'boolean', description: 'files is the repo\'s whole plan folder (archive the rest).' },
+        lane: { type: 'string' },
+      },
+      required: ['repo', 'files'],
+    },
+  },
+  {
+    name: 'plan_doc_list',
+    description: 'The Plans index: every plan, mock, jam, brief and routine document as a card (title, product category, kind, one-line summary, phase progress "2 of 5 done · now: X", stage, mock decision, workstream link; no body), newest first. Archived ones only with includeArchived. Tenant-scoped, read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        product: { type: 'string' },
+        kind: { type: 'string', enum: ['plan', 'mock', 'jam', 'brief', 'routine'] },
+        workstreamId: { type: 'string' },
+        includeArchived: { type: 'boolean' },
+        limit: { type: 'number', description: 'Default 300, max 500.' },
+      },
+    },
+  },
+  {
+    name: 'plan_doc_get',
+    description: 'One plan document in full: the body (markdown or HTML), phases, decision, links, workstream, source file and its history. Tenant-scoped, read-only.',
+    inputSchema: { type: 'object', properties: { planId: { type: 'string' } }, required: ['planId'] },
   },
   // ── RUNNER BACKLOG CURSOR (task-e9163eb9 — cross-machine backlog well) ──
   {
@@ -1653,6 +1786,7 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'], description: 'Priority for enqueued tasks (default P2)' },
         assignedAgent: { type: 'string', description: 'Specialist agent hint for enqueued tasks (optional)' },
         recommendedModel: { type: 'string', description: 'Model hint for enqueued tasks (optional)' },
+        jobClass: { type: 'string', description: 'Doorway API lane job class stamped on every enqueued task (review|audit|writer|digest|overflow; optional).' },
         notes: { type: 'string', description: 'Notes carried onto each enqueued task (optional)' },
         overlapPolicy: { type: 'string', enum: ['skip', 'stack'], description: 'skip (default): do not enqueue while the previous instance is still open. stack: always enqueue.' },
         enabled: { type: 'boolean', description: 'Whether the template fires (default true)' },
@@ -1675,6 +1809,7 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
         assignedAgent: { type: 'string' },
         recommendedModel: { type: 'string' },
+        jobClass: { type: 'string', description: 'Empty string clears it.' },
         notes: { type: 'string' },
         overlapPolicy: { type: 'string', enum: ['skip', 'stack'] },
         enabled: { type: 'boolean', description: 'Toggle the template on/off' },
@@ -2046,6 +2181,20 @@ export const TOOL_DEFINITIONS: McpToolDef[] = [
         source: { type: 'string', description: 'Where the notification originated (e.g. webhook, health-alert, scheduler)' },
       },
       required: ['message'],
+    },
+  },
+  {
+    name: 'operator_notify',
+    description: 'Tell the operator something that needs them — it reaches their phone (web push) even while a dashboard tab is open, plus the in-app bell and history. Kinds: waiting (a question only they can answer), release_done / release_failed (a production release), lane_stuck (a lane blocked or not moving), merge_go (a merge that needs them). Quiet hours and their "Needs you" preference still apply. Workstreams send waiting/blocked on their own; use this for releases, merges and watchdogs. Tenant-scoped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['waiting', 'release_done', 'release_failed', 'lane_stuck', 'merge_go'] },
+        title: { type: 'string', description: 'One plain line, e.g. "myAI 1.4 is live".' },
+        message: { type: 'string', description: 'Optional detail (one or two plain sentences).' },
+        url: { type: 'string', description: 'In-app page to open from the notification, e.g. "/swarm" or "/?stream=<id>". Same-origin paths only.' },
+      },
+      required: ['kind', 'title'],
     },
   },
   {
@@ -2665,7 +2814,12 @@ export async function executeTool(
   const perfStart = performance.now();
   let perfError = false;
   try {
-    return await dispatchTool(name, tenantId, args, ctx);
+    const result = await dispatchTool(name, tenantId, args, ctx);
+    // Workstreams auto-capture (workstreams/capture.ts): a successful task /
+    // plan / swarm call updates the operator's card. Fire-and-forget — it can
+    // never fail or slow this call.
+    captureToolCall(tenantId, name, args, result);
+    return result;
   } catch (err) {
     perfError = true;
     throw err;
@@ -2734,6 +2888,26 @@ async function dispatchTool(
     case 'runner_heartbeat': return handleRunnerHeartbeat(tenantId, args);
     case 'runner_liveness': return handleRunnerLiveness(tenantId, args);
     case 'worker_lane_status': return handleWorkerLaneStatus(tenantId, args);
+    case 'workstream_upsert': return upsertWorkstream(tenantId, args as UpsertInput, auditActorFromCtx(ctx));
+    case 'workstream_touch': return touchWorkstream(tenantId, args as unknown as CaptureEvent, auditActorFromCtx(ctx), process.env, { createIfMissing: args.attachOnly === true ? false : undefined });
+    case 'workstream_list': return listWorkstreams(tenantId, {
+      stage: args.stage as WorkstreamStage | undefined,
+      repo: args.repo as string | undefined,
+      includeDone: args.includeDone as boolean | undefined,
+      limit: args.limit as number | undefined,
+    });
+    case 'workstream_get': return getWorkstream(tenantId, String(args.streamId ?? ''));
+    case 'plan_doc_upsert': return upsertPlanDoc(tenantId, args as PlanDocInput, auditActorFromCtx(ctx));
+    case 'plan_doc_sync': return syncPlanFiles(tenantId, args as unknown as SyncInput, auditActorFromCtx(ctx));
+    case 'plan_doc_list': return listPlanDocs(tenantId, {
+      repo: args.repo as string | undefined,
+      product: args.product as string | undefined,
+      kind: args.kind as PlanKind | undefined,
+      workstreamId: args.workstreamId as string | undefined,
+      includeArchived: args.includeArchived as boolean | undefined,
+      limit: args.limit as number | undefined,
+    });
+    case 'plan_doc_get': return getPlanDoc(tenantId, String(args.planId ?? ''));
     case 'backlog_cursor_get': return handleBacklogCursorGet(tenantId);
     case 'backlog_cursor_set': return handleBacklogCursorSet(tenantId, args);
     case 'backlog_ledger_get': return handleBacklogLedgerGet(tenantId);
@@ -2826,6 +3000,7 @@ async function dispatchTool(
     case 'pattern_analyze': return handlePatternAnalyze(args);
     case 'standing_agents_status': return handleStandingAgentsStatus(tenantId);
     case 'notifications_send': return handleNotificationsSend(tenantId, args);
+    case 'operator_notify': return handleOperatorNotify(tenantId, args);
     case 'notifications_history': return handleNotificationsHistory(tenantId, args);
     case 'notifications_test': return handleNotificationsTest(tenantId, args);
     case 'health_alerts_status': return handleHealthAlertsStatus();
@@ -3152,6 +3327,7 @@ async function handleTasksCreate(tenantId: string, args: Record<string, unknown>
     assignedAgent: args.assignedAgent as string | undefined,
     recommendedModel: args.recommendedModel as string | undefined,
     recommendedModelPreference: args.recommendedModelPreference as boolean | undefined,
+    jobClass: args.jobClass as string | undefined,
     source: args.source as TaskSource | undefined,
     sourceId: args.sourceId as string | undefined,
     notes: args.notes as string | undefined,
@@ -3172,13 +3348,14 @@ async function handleTasksUpdate(tenantId: string, args: Record<string, unknown>
     assignedAgent: args.assignedAgent as string | undefined,
     recommendedModel: args.recommendedModel as string | undefined,
     recommendedModelPreference: args.recommendedModelPreference as boolean | undefined,
+    jobClass: args.jobClass as string | undefined,
     prUrl: args.prUrl as string | undefined,
     notes: args.notes as string | undefined,
     telegramMessageId: args.telegramMessageId as number | undefined,
     routedProfile: args.routedProfile as string | undefined,
     routedModel: args.routedModel as string | undefined,
     routedComplexity: args.routedComplexity as string | undefined,
-    executionLane: args.executionLane as 'claude' | 'agentic-fallback' | undefined,
+    executionLane: args.executionLane as 'claude' | 'agentic-fallback' | 'api-credit' | undefined,
     executionProvider: args.executionProvider as string | undefined,
     workType: args.workType as string | undefined,
     workTypeTier: args.workTypeTier as string | undefined,
@@ -4847,6 +5024,7 @@ async function handleRecurringTasksCreate(tenantId: string, args: Record<string,
     priority: args.priority as TaskPriority | undefined,
     assignedAgent: args.assignedAgent as string | undefined,
     recommendedModel: args.recommendedModel as string | undefined,
+    jobClass: args.jobClass as string | undefined,
     notes: args.notes as string | undefined,
     overlapPolicy,
     enabled: args.enabled as boolean | undefined,
@@ -4877,6 +5055,7 @@ async function handleRecurringTasksUpdate(tenantId: string, args: Record<string,
     priority: args.priority as TaskPriority | undefined,
     assignedAgent: args.assignedAgent as string | undefined,
     recommendedModel: args.recommendedModel as string | undefined,
+    jobClass: args.jobClass as string | undefined,
     notes: args.notes as string | undefined,
     overlapPolicy,
     enabled: args.enabled as boolean | undefined,
@@ -5531,6 +5710,14 @@ async function handleNotificationsSend(tenantId: string, args: Record<string, un
   });
 }
 
+/** operator_notify — a "needs you" push (notifications/operator.ts). */
+function handleOperatorNotify(tenantId: string, args: Record<string, unknown>) {
+  if (!isOperatorKind(args.kind)) throw new Error(`kind must be one of ${OPERATOR_KINDS.join(', ')}`);
+  if (typeof args.title !== 'string' || !args.title.trim()) throw new Error('title is required');
+  notifyOperator(tenantId, { kind: args.kind, title: args.title, message: typeof args.message === 'string' ? args.message : undefined, url: typeof args.url === 'string' ? args.url : undefined });
+  return { ok: true, kind: args.kind };
+}
+
 async function handleNotificationsHistory(tenantId: string, args: Record<string, unknown>) {
   const limit = (args.limit as number) || 20;
   const history = await getNotificationHistory(tenantId, limit);
@@ -5625,6 +5812,11 @@ function handleBrainExplore(tenantId: string, args: Record<string, unknown>) {
 }
 
 function handleBrainCommit(tenantId: string, args: Record<string, unknown>) {
+  // Name what's missing instead of failing deep in writeAtom (G2 F9: a bare
+  // call errored "Cannot read properties of undefined (reading 'toLowerCase')").
+  const missing = (['kind', 'slug', 'content'] as const).filter((k) => typeof args[k] !== 'string' || !(args[k] as string).trim());
+  if (missing.length) throw new Error(`brain_commit needs ${missing.join(', ')} (kind: session | handoff | memory)`);
+  if (!['session', 'handoff', 'memory'].includes(args.kind as string)) throw new Error(`brain_commit kind must be session, handoff or memory (got "${String(args.kind)}")`);
   const hasProvenance = args.code_repo || args.code_branch || args.code_sha || args.code_commits;
   const result = writeAtom({
     kind: args.kind as AtomKind,
@@ -5646,7 +5838,12 @@ function handleBrainCommit(tenantId: string, args: Record<string, unknown>) {
   if (result.lint?.warnings.length) {
     log.warn({ path: result.path, warnings: result.lint.warnings }, 'brain_commit: session atom quality lint flagged this write');
   }
-  return { ...result, deduped: !result.created };
+  // No git transport in this process by design (the gateway): say so up front
+  // — the host's brain push replicates it — instead of letting a later
+  // brain_status read the gap as "offline / UNPUSHED".
+  const env = brainEnvFor(tenantId);
+  const delegated = result.created && brainTransport(brainRemoteUrl(resolveBrainDir(env)), env) === 'delegated';
+  return { ...result, deduped: !result.created, ...(delegated ? { push: 'delegated', pushNote: delegatedNote(1) } : {}) };
 }
 
 function handleBrainObserve(tenantId: string, args: Record<string, unknown>) {
@@ -5763,6 +5960,7 @@ async function handleBrainMerge(tenantId: string, args: Record<string, unknown>)
     distilled,
     pushed: sync.pushed ?? false,
     ...(sync.reason ? { pushSkipped: sync.reason } : {}),
+    ...(sync.reason === 'delegated' ? { pushNote: delegatedNote(0) } : {}),
     // Surface a concurrent-device heal so the operator sees it happened.
     ...(sync.strategy === 'merge' || sync.strategy === 'ff'
       ? { reconciled: { strategy: sync.strategy, resolvedArtifacts: sync.resolvedArtifacts ?? [], distilled: sync.distilled ?? [] } }

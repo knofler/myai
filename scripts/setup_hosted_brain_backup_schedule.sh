@@ -14,10 +14,14 @@
 # discipline as the mongo mirror schedule (a machine must not grow a surprise
 # job). Install is idempotent: re-running rewrites the job in place.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BACKUP="$SCRIPT_DIR/hosted_brain_backup.sh"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LOG_DIR="$MYAI_HOME/logs"
 LAST_RUN_FILE="$MYAI_HOME/hosted-brain-backup.last"
 

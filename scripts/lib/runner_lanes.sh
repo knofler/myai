@@ -28,7 +28,10 @@
 runner_lanes_load() {
     local host="${1:-}" file="${RUNNER_LANES_FILE:-}"
     if [ -z "$file" ]; then
-        file="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/config/runner_lanes.txt"
+        # scripts/lib/../.. = repo root (was scripts/lib/.. = scripts/, which has
+        # no config/ — every caller that didn't set RUNNER_LANES_FILE silently
+        # got rc 1 and the claim=on default; found 2026-11-20).
+        file="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)/config/runner_lanes.txt"
     fi
     LANE_LOCAL_MODELS=""
     LANE_CODEX="off"

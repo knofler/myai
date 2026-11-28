@@ -3,11 +3,16 @@
 # on THIS host, what it is called, and how much of the host's runner budget it
 # gets (2026-10-22: more runner capacity, every runner inside project myai).
 #
-# docker-compose.yml defines generic slots gh-runner-1..RS_MAX (no repo names
-# ship there). This lib maps them, per host, in the state file
+# docker-compose.yml defines one service per app runner, gh-runner-<app> and
+# gh-runner-<app>-<N> for the 2nd+ instance (generated from config/gh_runners.txt
+# by scripts/gen_runner_services.sh; operator order 2026-11-27 replaced the
+# generic numbered slots gh-runner-1..16). This lib records, per host, which of
+# them run here in the state file
 #   ${MYAI_HOME:-~/.myai}/runners/slots.<host>      (never Dropbox)
 # one row per runner, tab-separated:
-#   <slot>  <owner/repo>  <instance>  <container>  <volume>  <runner name>
+#   <service>  <owner/repo>  <instance>  <container>  <volume>  <runner name>
+# A row whose first column is a NUMBER is a pre-2026-11-27 slot row;
+# `runner_selfhosted.sh rename` moves it to its app service.
 #
 # Names: container myai-gh-runner-<repo>[-N]; volume <repo>-gh-runner-config[-N]
 # (instance 1 keeps whatever volume already holds its registration); runner
@@ -22,11 +27,15 @@
 # bash 3.2-safe; safe under `set -euo pipefail`. Touchpoints are plain
 # functions so tests can stub them.
 
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 RS_HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-RS_MAX="${RS_MAX:-8}"
+RS_MAX="${RS_MAX:-32}"   # runners per host (sanity cap)
 
 rs_host()  { hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || true; }
-rs_dir()   { printf '%s/runners' "${MYAI_HOME:-$HOME/.myai}"; }
+rs_dir()   { printf '%s/runners' "$(myai_state_home)"; }
 rs_state() { printf '%s/slots.%s' "$(rs_dir)" "$(rs_host)"; }
 rs_conf()  { printf '%s' "${GH_RUNNERS_CONF:-$RS_HERE/../../config/gh_runners.txt}"; }
 
@@ -40,10 +49,10 @@ rs_rows() {
   awk -F'\t' '!/^#/ && NF >= 6' "$f"
 }
 
-# rs_field <slot> <col> → one field of that slot's row (2 repo … 6 name).
+# rs_field <service> <col> → one field of that runner's row (2 repo … 6 name).
 rs_field() { rs_rows | awk -F'\t' -v s="$1" -v c="$2" '$1 == s { print $c; exit }'; }
 
-# rs_find <owner/repo> <instance> → slot (rc 1 when none).
+# rs_find <owner/repo> <instance> → its row key (service; rc 1 when none).
 rs_find() {
   local s
   s="$(rs_rows | awk -F'\t' -v r="$1" -v i="$2" '$2 == r && $3 == i { print $1; exit }')"
@@ -54,16 +63,23 @@ rs_find() {
 # rs_instances <owner/repo> → the instance numbers this host runs for <repo>.
 rs_instances() { rs_rows | awk -F'\t' -v r="$1" '$2 == r { print $3 }' | sort -n; }
 
-# rs_free_slot → the lowest unused slot number (rc 1 when all RS_MAX are taken).
-rs_free_slot() {
-  local n=1 used
-  used=" $(rs_rows | cut -f1 | tr '\n' ' ') "
-  while [ "$n" -le "$RS_MAX" ]; do
-    case "$used" in *" $n "*) ;; *) printf '%s' "$n"; return 0 ;; esac
-    n=$((n + 1))
-  done
-  return 1
+# rs_service <owner/repo> <instance> → its compose service: gh-runner-<app>,
+# gh-runner-<app>-<N> for instance N ≥ 2.
+rs_service() {
+  local sfx=""
+  if [ "$2" != 1 ]; then sfx="-$2"; fi
+  printf 'gh-runner-%s%s' "$(rs_repo_name "$1")" "$sfx"
 }
+
+# rs_env_key <service> → its GH_RUNNER_<KEY>_* key (gh-runner-llm-2 → LLM_2,
+# gh-runner-medialive_NEXT → MEDIALIVE_NEXT; a legacy numeric slot 7 → 7).
+rs_env_key() { printf '%s' "${1#gh-runner-}" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+
+# rs_is_numeric <key> → 0 for a pre-2026-11-27 numbered slot row.
+rs_is_numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# rs_has_room → 0 while this host runs fewer than RS_MAX runners.
+rs_has_room() { [ "$(rs_rows | wc -l | tr -d ' ')" -lt "$RS_MAX" ]; }
 
 # rs_names <owner/repo> <instance> → "<container>\t<volume>\t<runner name>"
 # for a NEW row (an existing row keeps its own values).
@@ -74,17 +90,17 @@ rs_names() {
   printf 'myai-gh-runner-%s%s\t%s-gh-runner-config%s\tmyai-%s%s\n' "$repo" "$sfx" "$repo" "$sfx" "$(rs_host)" "$sfx"
 }
 
-# rs_put <slot> <owner/repo> <instance> <container> <volume> <name> — upsert.
+# rs_put <service> <owner/repo> <instance> <container> <volume> <name> — upsert.
 rs_put() {
   local f tmp
   f="$(rs_state)"; mkdir -p "$(rs_dir)" 2>/dev/null || return 1
   tmp="$f.tmp.$$"
   { [ -f "$f" ] && awk -F'\t' -v s="$1" '$1 != s' "$f"
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6"
-  } | sort -n > "$tmp" && mv -f "$tmp" "$f"
+  } | LC_ALL=C sort -t "$(printf '\t')" -k2,2 -k3,3n > "$tmp" && mv -f "$tmp" "$f"
 }
 
-# rs_del <slot>
+# rs_del <service>
 rs_del() {
   local f tmp
   f="$(rs_state)"; [ -f "$f" ] || return 0
@@ -114,6 +130,24 @@ rs_weight() { local w; w="$(_rs_conf_row "$1" | awk '{ print $2 }')"; printf '%s
 # rs_stopped_by_choice <owner/repo> → 0 when this host's row marks it `stopped`.
 rs_stopped_by_choice() { [ "$(_rs_conf_row "$1" | awk '{ print $3 }')" = stopped ]; }
 
+# rs_host_repos → every owner/repo configured for THIS host in gh_runners.txt,
+# one per line, in file order: exact-host rows first, then `*` rows whose repo
+# has no exact-host row (exact wins, same precedence as _rs_conf_row). This is
+# the set `runner_selfhosted.sh up --all` brings up on this host.
+rs_host_repos() {
+  local conf host
+  conf="$(rs_conf)"; [ -f "$conf" ] || return 0
+  host="$(rs_host)"
+  awk -v h="$host" '
+    /^[[:space:]]*#/ || NF < 3 { next }
+    tolower($1) == h { if (!($2 in sh)) { sh[$2]=1; ho[++nh]=$2 } }
+    $1 == "*"        { if (!($2 in ss)) { ss[$2]=1; so[++ns]=$2 } }
+    END {
+      for (i = 1; i <= nh; i++) print ho[i]
+      for (i = 1; i <= ns; i++) if (!(so[i] in sh)) print so[i]
+    }' "$conf"
+}
+
 # _rs_mb <docker size> → megabytes ("16g" → 16384, "512m" → 512).
 _rs_mb() {
   printf '%s' "$1" | awk '{
@@ -122,7 +156,7 @@ _rs_mb() {
     printf "%d", n }'
 }
 
-# rs_share <slot> [extra-weight] → "<mem>\t<cpus>" for that slot: the host budget
+# rs_share <service> [extra-weight] → "<mem>\t<cpus>" for that runner: the host budget
 # (resolve_runner_mem / resolve_runner_cpus) × its weight ÷ the total weight of
 # every row in the state file (+ extra-weight for runners about to be added).
 # Floors: 512m and 0.5 cpu.

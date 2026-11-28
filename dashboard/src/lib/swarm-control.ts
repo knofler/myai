@@ -93,9 +93,72 @@ export interface SwarmLive {
   events: SwarmEvent[];
 }
 
-/** What /api/swarm/control returns: the aggregate, or why there isn't one. */
+/** One host's published snapshot, as the hosted page describes it. */
+export interface SnapshotHost {
+  host: string;
+  asOf: string;
+  ageMs: number;
+  /** Older than 2 minutes — the page shows a stale badge. */
+  stale: boolean;
+}
+
+/**
+ * Where the aggregate came from. `gateway` = live from this machine's gateway
+ * (actions allowed). `snapshot` = the newest Atlas snapshot a Mac published
+ * (the hosted path): show "as of <asOf>, from <host>", and `hosts` lists every
+ * host's snapshot, newest first.
+ */
+export type SnapshotSource = { kind: 'snapshot'; hosts: SnapshotHost[] } & SnapshotHost;
+export type SwarmLiveSource = { kind: 'gateway' } | SnapshotSource;
+
+/** The one-line reason every disabled action shows on a snapshot (hosted) view. */
+export const READ_ONLY_REASON =
+  'Read-only here: actions run through your Mac’s gateway. Open the dashboard on that Mac to act.';
+/** Shown instead when the snapshot is stale: the relay needs a live gateway. */
+export const STALE_READ_ONLY_REASON =
+  'Read-only: no Mac has published a fresh swarm snapshot in the last 2 minutes, so actions can’t be relayed. They’ll come back once a gateway publishes again.';
+
+// ── Hosted command relay (operator approval 2026-10-28) ──────────────────────
+// On a snapshot view, actions are queued in Atlas for the snapshot's host and
+// run by its gateway (runtime/src/swarm/action-relay.ts). handoff never relays.
+
+export const RELAY_VERBS = ['tell', 'ack', 'release_claim', 'stop_swarm'] as const;
+export type RelayVerb = (typeof RELAY_VERBS)[number];
+
+/** queued → running → done | refused; queued → expired (2 min); running → failed (gateway died). */
+export type RelayStatus = 'queued' | 'running' | 'done' | 'refused' | 'expired' | 'failed';
+
+/** One relayed request as the page sees it (POST /api/swarm/action, GET /api/swarm/relay/<id>). */
+export interface RelayView {
+  requestId: string;
+  status: RelayStatus;
+  host: string;
+  verb: string;
+  requestedAt: string;
+  expiresAt: string;
+  finishedAt?: string;
+  result?: SwarmActionResult;
+  /** One line for the notice, e.g. "Queued for the target host. Waiting for its gateway to pick it up." */
+  message: string;
+}
+
+/**
+ * What /api/swarm/control returns: the aggregate, or why there isn't one.
+ * `source`, `relay` and `readOnly` are absent from older dashboards' responses;
+ * treat a missing `source` as the gateway. On a snapshot view exactly one of:
+ *  - `relay`: the snapshot is fresh, so actions in `relay.verbs` are queued for
+ *    `relay.host` (show `relay.note`; disable the verbs not listed, i.e. handoff);
+ *  - `readOnly`: stale snapshot, so every action is disabled with `readOnly.reason`.
+ */
 export type SwarmControlResponse =
-  | { available: true; live: SwarmLive; fetchedAt: string }
+  | {
+      available: true;
+      live: SwarmLive;
+      fetchedAt: string;
+      source?: SwarmLiveSource;
+      relay?: { host: string; verbs: RelayVerb[]; note: string };
+      readOnly?: { reason: string };
+    }
   | { available: false; reason: string; fetchedAt: string };
 
 // ── Operator actions (phase 3) ───────────────────────────────────────────────

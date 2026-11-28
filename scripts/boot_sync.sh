@@ -65,6 +65,9 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 # (mirrors gh_runner_mem.txt). An explicit GATEWAY_MEM_LIMIT in the env wins.
 # shellcheck source=scripts/lib/stack_limits.sh
 . "$HERE/lib/stack_limits.sh"
+# git_net: brain fetch/push retry over HTTPS when SSH:22 is blocked (2026-11-02).
+# shellcheck source=scripts/lib/git_net.sh
+if [ -f "$HERE/lib/git_net.sh" ]; then . "$HERE/lib/git_net.sh"; else git_net() { local d="$1"; shift; git -C "$d" "$@"; }; fi
 export GATEWAY_MEM_LIMIT="${GATEWAY_MEM_LIMIT:-$(resolve_gateway_mem)}"
 
 APPLY=1
@@ -105,7 +108,7 @@ note_needs() { NEEDS+=("$1"); }
 if [ "$DO_BRAIN" = 1 ]; then
   BRAIN_DIR="${MYAI_BRAIN_DIR:-$HOME/.myai/brain}"
   if [ -d "$BRAIN_DIR/.git" ] && git -C "$BRAIN_DIR" remote get-url origin >/dev/null 2>&1; then
-    git -C "$BRAIN_DIR" fetch -q origin 2>/dev/null
+    git_net "$BRAIN_DIR" fetch -q origin 2>/dev/null
 
     if [ -n "$(git -C "$BRAIN_DIR" status --porcelain 2>/dev/null)" ]; then
       note_needs "brain: working tree dirty — sync skipped. Commit or stash in $BRAIN_DIR, then re-run."
@@ -194,7 +197,7 @@ Revert: backup/pre-boot-sync-$(hostname -s)" 2>/dev/null; then
             FORCE_FAIL_ONCE=0
             return 1
           fi
-          git -C "$BRAIN_DIR" push -q origin main 2>/dev/null
+          git_net "$BRAIN_DIR" push -q origin main 2>/dev/null
         }
 
         ahead2="$(git -C "$BRAIN_DIR" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)"

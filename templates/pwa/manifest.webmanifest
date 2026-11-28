@@ -1,0 +1,23 @@
+{
+  "id": "/",
+  "name": "__APP_NAME__",
+  "short_name": "__SHORT_NAME__",
+  "description": "__DESCRIPTION__",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "__THEME__",
+  "theme_color": "__THEME__",
+  "categories": ["__CATEGORY__"],
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "__SHORTCUT_1_NAME__", "url": "__SHORTCUT_1_URL__", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "__SHORTCUT_2_NAME__", "url": "__SHORTCUT_2_URL__", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] }
+  ]
+}

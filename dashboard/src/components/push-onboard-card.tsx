@@ -33,8 +33,14 @@ export function PushOnboardCard() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [quiet, setQuiet] = useState<QuietPrefs | null>(null);
+  const [iosInstall, setIosInstall] = useState(false);
 
   useEffect(() => {
+    if (pushSupport() === 'ios-install-first' && !window.localStorage.getItem(DISMISS_KEY)) {
+      setIosInstall(true);
+      setShow(true);
+      return;
+    }
     if (pushSupport() !== 'ok') return;
     if (window.localStorage.getItem(DISMISS_KEY)) return;
     let cancelled = false;
@@ -74,6 +80,26 @@ export function PushOnboardCard() {
   }, []);
 
   if (!show) return null;
+  if (iosInstall) {
+    return (
+      <div className="mb-5">
+        <Card title="Get notified on this iPhone" accent="emerald">
+          <div className="p-4 space-y-3">
+            <p className="text-sm text-[rgb(var(--text-primary))] leading-snug">
+              iPhone only sends web notifications to apps on the Home Screen. Tap Share, then <strong>Add to Home Screen</strong>, open myAI from the Home Screen, and turn notifications on here.
+            </p>
+            <button
+              type="button"
+              onClick={dismiss}
+              className="px-3 py-1.5 rounded-lg border border-[rgb(var(--border-subtle))] text-xs text-[rgb(var(--text-secondary))] hover:text-[rgb(var(--text-primary))] transition-colors"
+            >
+              Got it
+            </button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
 
   const pushUnconfigured = quiet?.pushConfigured === false;
   const window_ = quiet?.quietStart && quiet?.quietEnd ? `${quiet.quietStart}–${quiet.quietEnd}` : null;
@@ -93,7 +119,7 @@ export function PushOnboardCard() {
           </p>
           {pushUnconfigured && (
             <p className="text-label text-yellow-500/80">
-              Push isn’t configured on the gateway yet (set VAPID keys in AI/.env) — you can still enable it once it is.
+              Push isn’t set up yet (the VAPID keys are missing) — you can enable it here once it is.
             </p>
           )}
           {error && <p role="alert" className="text-label text-red-400/80">{error}</p>}

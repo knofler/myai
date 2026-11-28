@@ -15,11 +15,15 @@ if [ -f /.dockerenv ] || [ -n "$MYAI_IN_CONTAINER" ]; then
   exit 0
 fi
 
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-SCRIPT="$ROOT/scripts/dropbox_ignore_artifacts.sh"
-[ -f "$SCRIPT" ] || SCRIPT="$ROOT/AI/scripts/dropbox_ignore_artifacts.sh"  # managed-repo layout
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+SCRIPT=""
+if command -v fw_script >/dev/null 2>&1; then
+  SCRIPT="$(fw_script dropbox_ignore_artifacts.sh 2>/dev/null || true)"
+fi
 
-if [ -x "$SCRIPT" ]; then
+if [ -n "$SCRIPT" ] && [ -x "$SCRIPT" ]; then
   "$SCRIPT" --quiet
 else
   exit 0

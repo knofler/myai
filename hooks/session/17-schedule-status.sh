@@ -31,9 +31,13 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
 # can never again disagree about what a given checkout's repo id is (e.g. the
 # master repo's folder is literally "AI" but its canonical id is
 # "ai_management").
-for _ridlib in "$ROOT/scripts/lib/repo_id.sh" "$ROOT/AI/scripts/lib/repo_id.sh"; do
-    [ -f "$_ridlib" ] && . "$_ridlib" && break
-done
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+_ridlib=""
+if command -v fw_lib >/dev/null 2>&1; then _ridlib="$(fw_lib repo_id.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_ridlib" ] && [ -f "$_ridlib" ] && . "$_ridlib"
 if command -v canonical_repo_id >/dev/null 2>&1; then
     NAME=$(canonical_repo_id "$ROOT")
 else
@@ -43,10 +47,11 @@ syd() { TZ=Australia/Sydney date -r "$1" "+%d %b %H:%M AEST" 2>/dev/null; }
 
 # Host→gateway calls MUST carry x-gateway-local-token (enforce=true 401s the Docker
 # bridge IP otherwise; curl -sf swallows the 401 → silent empty banner). See
-# scripts/lib/gateway.sh — master and managed layouts both tried.
-for _gwlib in "$ROOT/scripts/lib/gateway.sh" "$ROOT/AI/scripts/lib/gateway.sh"; do
-    [ -f "$_gwlib" ] && . "$_gwlib" && break
-done
+# scripts/lib/gateway.sh — resolved from installed myai package.
+_gwlib=""
+if command -v fw_lib >/dev/null 2>&1; then _gwlib="$(fw_lib gateway.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_gwlib" ] && [ -f "$_gwlib" ] && . "$_gwlib"
 GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
 
 # Query every historical alias of NAME (not just its current canonical
@@ -171,17 +176,16 @@ fi
 # $/token table (PRICES_PER_M, gating AGENTIC_FALLBACK_DAILY_USD_CAP) shows
 # on every session start, not only when the agentic lane happens to fire.
 pricing_line=""
-for _oa in "$ROOT/scripts/lib/openai_agent.py" "$ROOT/AI/scripts/lib/openai_agent.py"; do
-    if [ -f "$_oa" ]; then
-        pricing_out=$(/usr/bin/python3 "$_oa" --check-pricing 2>/dev/null)
-        pricing_rc=$?
-        if [ "$pricing_rc" -ne 0 ] && [ -n "$pricing_out" ]; then
-            pricing_msg="${pricing_out#\[openai-agent\] }"
-            pricing_line="  ${Y}⚠ PRICING STALE${R}  ${D}${pricing_msg}${R}"
-        fi
-        break
+_oa=""
+if command -v fw_lib >/dev/null 2>&1; then _oa="$(fw_lib openai_agent.py 2>/dev/null || true)"; fi
+if [ -n "$_oa" ] && [ -f "$_oa" ]; then
+    pricing_out=$(/usr/bin/python3 "$_oa" --check-pricing 2>/dev/null)
+    pricing_rc=$?
+    if [ "$pricing_rc" -ne 0 ] && [ -n "$pricing_out" ]; then
+        pricing_msg="${pricing_out#\[openai-agent\] }"
+        pricing_line="  ${Y}⚠ PRICING STALE${R}  ${D}${pricing_msg}${R}"
     fi
-done
+fi
 
 # ── planner drift (task-5a79bd74) — queue_topup.sh --report already computes
 # whether CONSUMED backlog items actually shipped (done) vs are still in-flight
@@ -190,13 +194,12 @@ done
 # WELL LOW / PRICING STALE precedent: run the compact --summary mode here so
 # planner effectiveness is visible on every session start.
 drift_line=""
-for _qt in "$ROOT/scripts/queue_topup.sh" "$ROOT/AI/scripts/queue_topup.sh"; do
-    if [ -f "$_qt" ]; then
-        drift_out=$(bash "$_qt" --summary 2>/dev/null)
-        [ -n "$drift_out" ] && drift_line="  ${C}◆ DRIFT${R}  ${D}${drift_out}${R}"
-        break
-    fi
-done
+_qt=""
+if command -v fw_script >/dev/null 2>&1; then _qt="$(fw_script queue_topup.sh 2>/dev/null || true)"; fi
+if [ -n "$_qt" ] && [ -f "$_qt" ]; then
+    drift_out=$(bash "$_qt" --summary 2>/dev/null)
+    [ -n "$drift_out" ] && drift_line="  ${C}◆ DRIFT${R}  ${D}${drift_out}${R}"
+fi
 
 # ── test->main ship drift (task-d4350b8f) — surface the condition the
 # runner's ship step (scripts/runner_ship_step.sh) acts on BEFORE it becomes a

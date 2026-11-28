@@ -38,11 +38,15 @@
 # Install is idempotent: re-running rewrites both jobs in place with the new
 # cadence. bash 3.2-safe.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 SYNC="$SCRIPT_DIR/mongo_sync.sh"
 STALENESS="$SCRIPT_DIR/mongo_sync_staleness.sh"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LOG_DIR="$MYAI_HOME/logs"
 SYNC_LAST_RUN_FILE="${MONGO_SYNC_LOG:-}"
 [ -n "$SYNC_LAST_RUN_FILE" ] || SYNC_LAST_RUN_FILE="$(cd "$SCRIPT_DIR/.." && pwd)/state/.mongo_sync_last"

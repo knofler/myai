@@ -43,13 +43,14 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
 from repo_index_schema import connect, month_bucket_of, set_meta  # noqa: E402
+from myai_home import state_home  # noqa: E402
 
 
 def resolve_brain_dir(env: dict) -> str | None:
     explicit = env.get("MYAI_BRAIN_DIR")
     if explicit:
         return explicit
-    home = env.get("MYAI_HOME") or os.path.join(env.get("HOME", ""), ".myai")
+    home = state_home(env)
     pointer = os.path.join(home, "brain.path")
     if os.path.isfile(pointer):
         with open(pointer, encoding="utf-8") as fh:

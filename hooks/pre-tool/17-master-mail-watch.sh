@@ -9,6 +9,11 @@
 # process scan; a found watcher is cached for SWARM_WATCH_RECHECK seconds
 # (default 60) per session pid. The arming call itself (a Bash command running
 # mail_watch.sh) is not nagged. Runner fires and SWARM_MASTER_ENSURE=0 skip it.
+#
+# Never nags the DECIDER lane (config/swarm_roles.txt — the master,
+# kept by its token-free hold-loop; myai-mail carries the mail), and nags nobody while a NON-SESSION holder
+# (the mail container) validly holds the coordinator lease: then the
+# router reads the coordinator inbox and no session needs a watcher for it.
 set +e
 
 [ "${MYAI_RUNNER_FIRE:-0}" = 1 ] && exit 0
@@ -21,10 +26,16 @@ CONF="$SDIR/master.$HOST"
 [ -s "$CONF" ] || exit 0
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$HERE/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 LIB=""
-for cand in "$HERE/scripts/lib" "$(git rev-parse --show-toplevel 2>/dev/null)/scripts/lib"; do
-  [ -f "$cand/swarm_master_config.sh" ] && { LIB="$cand"; break; }
-done
+if command -v fw_pkg_root >/dev/null 2>&1; then
+  _FW_ROOT="$(fw_pkg_root 2>/dev/null || true)"
+  [ -n "$_FW_ROOT" ] && [ -f "$_FW_ROOT/scripts/lib/swarm_master_config.sh" ] && LIB="$_FW_ROOT/scripts/lib"
+elif [ -f "$HERE/scripts/lib/swarm_master_config.sh" ]; then
+  LIB="$HERE/scripts/lib"
+fi
 [ -n "$LIB" ] || exit 0
 # shellcheck source=/dev/null
 . "$LIB/session_registry.sh" 2>/dev/null
@@ -32,7 +43,19 @@ done
 . "$LIB/session_lanes.sh" 2>/dev/null
 # shellcheck source=/dev/null
 . "$LIB/swarm_master_config.sh" 2>/dev/null
+# shellcheck source=/dev/null
+. "$LIB/swarm_host_roles.sh" 2>/dev/null
 
+# The doorway lane (MYAI_DOORWAY_LANE, scripts/lib/operator_names.sh) is a
+# remote doorway and never runs a watcher (when it is the decider its hold-loop
+# keeps the badge). Any OTHER master is a working lane and IS nagged. The
+# router lane is never nagged.
+# shellcheck source=/dev/null
+. "$LIB/operator_names.sh" 2>/dev/null
+command -v opn_doorway >/dev/null 2>&1 && [ "$(session_profile)" = "$(opn_doorway)" ] && exit 0
+if command -v shr_lane_blocked >/dev/null 2>&1; then
+  shr_lane_blocked "$(session_profile)" && exit 0
+fi
 [ "$(session_profile)" = "$(smc_master_lane)" ] || exit 0
 smc_is_master_session || exit 0
 PID="$(_lanes_self_pid)"
@@ -50,6 +73,23 @@ case "$INPUT" in *mail_watch.sh*) exit 0 ;; esac
 if lanes_has_watcher "$PID"; then
   printf '%s\n' "$NOW" > "$CACHE" 2>/dev/null
   exit 0
+fi
+
+# Last, and only on the nag path (one bounded gateway read): a valid lease held
+# by the mail daemon means nobody needs a watcher for coordinator mail.
+# Cached like a found watcher.
+if [ -f "$LIB/keyed_lease.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$LIB/keyed_lease.sh" 2>/dev/null
+  _info="$(KL_TIMEOUT="${KL_TIMEOUT:-2}" kl_get "swarm-coordinator:$HOST" 2>/dev/null)"
+  case "$_info" in
+    present*)
+      _holder="$(printf '%s' "$_info" | cut -f2)"; _stale="$(printf '%s' "$_info" | cut -f4)"
+      if [ "$_stale" = false ] && shr_is_daemon_holder "$_holder"; then
+        printf '%s\n' "$NOW" > "$CACHE" 2>/dev/null
+        exit 0
+      fi ;;
+  esac
 fi
 
 WATCH="$(cd "$LIB/.." && pwd)/mail_watch.sh"

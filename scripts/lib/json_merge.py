@@ -66,6 +66,7 @@ change anything?" without mutating the repo it's inspecting.
 """
 import json
 import os
+import re
 import sys
 
 
@@ -149,6 +150,43 @@ def merge(master, target, path=()):
     return master
 
 
+# ANCHOR RULE (2026-11-23, mail-640b7f23 B): hook commands used to be relative
+# (./hooks/pre-tool/01-block-push-main.sh). Claude Code runs a hook in the
+# session's CURRENT directory, so after a `cd plan/visual` every hook exited
+# 127 and the PreToolUse safety rails failed OPEN. The master now anchors every
+# path at "$CLAUDE_PROJECT_DIR". Because hook entries pair by their command
+# string, a target still carrying the old relative form would keep it as a
+# "repo-local addition" next to the new entry, so every hook would run twice
+# (once broken). Rewriting the target's relative paths to the anchored form
+# (and the master's) BEFORE the merge makes old and new pair up. Only settings-shaped keys are
+# touched (hooks, disabledHooks, statusLine), so .mcp.json etc. are unaffected.
+_REL_HOOK_PATH = re.compile(r'(^|[\s;&|(])\./((?:AI/)?(?:hooks|scripts)/)')
+_ANCHOR = '"$CLAUDE_PROJECT_DIR"/'
+
+
+def anchor_command(cmd):
+    return _REL_HOOK_PATH.sub(lambda m: m.group(1) + _ANCHOR + m.group(2), cmd)
+
+
+def _anchor_commands(value):
+    if isinstance(value, dict):
+        return {k: (anchor_command(v) if k == "command" and isinstance(v, str)
+                    else _anchor_commands(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_anchor_commands(v) for v in value]
+    return value
+
+
+def anchor_hook_paths(doc):
+    if not isinstance(doc, dict):
+        return doc
+    out = dict(doc)
+    for key in ("hooks", "disabledHooks", "statusLine"):
+        if key in out:
+            out[key] = _anchor_commands(out[key])
+    return out
+
+
 def canon(value):
     return json.dumps(value, sort_keys=True)
 
@@ -167,6 +205,9 @@ def main():
     except (OSError, ValueError) as e:
         print(f"master {master_path} unreadable: {e}", file=sys.stderr)
         return 1
+    # Both sides are anchored so a relative master (old checkout, test
+    # fixture) still pairs with an anchored target, and output is always anchored.
+    master = anchor_hook_paths(master)
 
     if not os.path.exists(target_path):
         if not check_only:
@@ -183,7 +224,7 @@ def main():
         print(f"target {target_path} invalid — left untouched: {e}", file=sys.stderr)
         return 2
 
-    merged = merge(master, target)
+    merged = merge(master, anchor_hook_paths(target))
     if canon(merged) == canon(target):
         print("unchanged")
         return 0

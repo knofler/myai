@@ -5,6 +5,10 @@
 # If no target, checks all managed repos from config/managed_repos.txt
 
 set -o pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Old usernames that must not linger in a repo (e.g. after an account rename):
@@ -21,8 +25,14 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib/repo_paths.sh" 2>/dev/null || true
 # AI_RULES §11a — vercel.json must live in the Vercel project's Root Directory.
 . "$SCRIPT_DIR/lib/vercel_root.sh" 2>/dev/null || true
+# AI_RULES §11b — a Vercel project deploys from GitHub with production branch main.
+# vercel_git.sh is personal's shared check (make_prod/init_blueprint use it too);
+# when it is absent the check below is a silent no-op.
+[ -f "$SCRIPT_DIR/lib/vercel_git.sh" ] && . "$SCRIPT_DIR/lib/vercel_git.sh" 2>/dev/null
 # AI_RULES §21 — self-hosted runners only (outside exempt orgs).
 . "$SCRIPT_DIR/lib/selfhosted_runner.sh" 2>/dev/null || true
+# AI_RULES §22 — AI notes never in a public / guarded-org repo (AI_NOTES_GUARDED_OWNERS).
+. "$SCRIPT_DIR/lib/ai_notes.sh" 2>/dev/null || true
 TRACKING_FILE="$REPO_DIR/config/managed_repos.txt"
 
 # Colors
@@ -224,6 +234,21 @@ check_vercel_root_placement() {
         fi
     done
 
+    # Deny-by-default gate (2026-11-26): the authoritative vercel.json (Root
+    # Directory, else repo root) must carry git.deploymentEnabled "**":false.
+    # Without it every branch Vercel isn't told about (lane/*, dependabot/*,
+    # claude/*) builds a preview; the fleet hit 100 deploys/24h and blocked prod.
+    local gate_vj="$d/vercel.json"
+    [ -n "$rootsub" ] && gate_vj="$d/$rootsub/vercel.json"
+    if [ -f "$gate_vj" ]; then
+        if jq -e '.git.deploymentEnabled["**"] == false' "$gate_vj" >/dev/null 2>&1; then
+            pass "$(basename "$d")/${gate_vj#"$d"/}: deploy gate is deny-by-default (\"**\": false)"
+        else
+            fail "$(basename "$d")/${gate_vj#"$d"/}: deploy gate is NOT deny-by-default — lane/*, dependabot/* and claude/* branches still build previews (account cap 100/24h). Fix: ./scripts/rollout_ci_thrift.sh --apply"
+            placement_fail=1
+        fi
+    fi
+
     # Opt-in (network + auth): confirm crons actually deployed after a prod deploy.
     # OFF by default so the fleet sweep stays fast and offline; set HEALTH_VERCEL_CRONS=1.
     if [ "${HEALTH_VERCEL_CRONS:-0}" = 1 ] && [ "$linked" = 1 ] && command -v vercel >/dev/null 2>&1; then
@@ -237,6 +262,341 @@ check_vercel_root_placement() {
         fi
     fi
     return $placement_fail
+}
+
+check_vercel_git_link() {
+    # AI_RULES §11b (incident plank + skyscrawl, 2026-11-24): a Vercel project
+    # made with `vercel link` alone is never connected to GitHub, so merges to
+    # main deploy nothing and prod is pushed by hand with `vercel deploy --prod`.
+    # A project linked while the GitHub default branch was `test` gets
+    # productionBranch=test, so prod follows test. Both are FAILs.
+    # A .vercel link to a deleted project is a WARN (stale link, nothing deploys).
+    # No token / no network is a WARN-skip, never a FAIL. Opt out: HEALTH_VERCEL_GIT=0.
+    # $1 = repo root. Returns non-zero on a confirmed FAIL.
+    local d="$1" st rc=0
+    [ "${HEALTH_VERCEL_GIT:-1}" = 0 ] && return 0
+    [ -f "$d/.vercel/project.json" ] || return 0
+    declare -F vercel_git_status >/dev/null 2>&1 || return 0
+    st="$(vercel_git_status "$d/.vercel/project.json" 2>/dev/null)" || rc=$?
+    case "$rc" in
+        0) pass "Vercel deploys from Git, production branch main ($st)" ;;
+        1) fail "Vercel project has NO Git link — merges to main deploy nothing (AI_RULES §11b). Fix: source scripts/lib/vercel_git.sh && vercel_git_ensure <repo> <owner/repo>"
+           return 1 ;;
+        2) fail "Vercel production branch is '${st##* }', not main ($st) — prod follows the wrong branch (AI_RULES §11b). Fix: vercel_git_ensure <repo> <owner/repo> (sets GitHub default=main, re-links)"
+           return 1 ;;
+        4) warn "stale .vercel link — Vercel project not found (deleted?). Remove .vercel/ or re-link" ;;
+        *) warn "Vercel Git link not verified (no token or no network) — skipped" ;;
+    esac
+    return 0
+}
+
+check_swarm_rule() {
+    # AI_RULES §23 — THE RULE (operator 2026-11-23, mail-8764d312): the decider
+    # (tech, config/swarm_roles.txt) holds the swarm-coordinator badge
+    # (token-free hold-loop), the myai-mail router only carries mail on
+    # mail-router:<host>. `swarm_master.sh check` exits 2 (RED) when the router
+    # holds swarm-coordinator, or when the badge holder is not the decider
+    # while a decider session is live on this host — that is a FAIL here.
+    # rc 1 (WARN: gateway down, failover, no hold-loop) and rc 3 (no master
+    # file) are warnings. $1 = repo root (holds scripts/swarm_master.sh).
+    local sm="${SWARM_MASTER_SH:-$1/scripts/swarm_master.sh}" out rc=0
+    [ -f "$sm" ] || return 0
+    out="$(bash "$sm" check 2>&1)" || rc=$?
+    out="$(printf '%s' "$out" | head -1)"
+    case "$rc" in
+        0) pass "Swarm rule: ${out#OK — }" ;;
+        2) fail "Swarm rule broken (§23): $out"; return 1 ;;
+        *) warn "Swarm rule: $out" ;;
+    esac
+    return 0
+}
+
+check_doorway_lane() {
+    # Doorway lane (2026-11-23; MYAI_DOORWAY_LANE, scripts/lib/operator_names.sh).
+    # FAIL: `swarm_master.sh doorway-check` rc 2 — the doorway holds
+    # swarm-coordinator while the decider or heavy lane is live, or a doorway
+    # session runs a mail watcher. WARN: the lane (fleet month-to-date) or any
+    # class is at ≥ 70% of its cap (DOORWAY_WARN_AT, default 0.7) — only when a
+    # spend script is configured (DOORWAY_BUDGET_SH). $1 = repo root. Seam:
+    # SWARM_MASTER_SH.
+    local sm="${SWARM_MASTER_SH:-$1/scripts/swarm_master.sh}"
+    local mb="" out rc=0 rec line
+    if [ -f "$1/scripts/lib/operator_names.sh" ]; then
+        # shellcheck source=/dev/null
+        . "$1/scripts/lib/operator_names.sh"
+        mb="$(opn_budget_sh)"
+    fi
+    if [ -f "$sm" ]; then
+        out="$(bash "$sm" doorway-check 2>&1)" || rc=$?
+        out="$(printf '%s' "$out" | head -1)"
+        if [ "$rc" = 2 ]; then fail "Doorway lane rule broken: $out"; return 1; fi
+    fi
+    [ -n "$mb" ] && [ -f "$mb" ] || return 0
+    rec="$(bash "$mb" --json 2>/dev/null | head -1)"
+    [ -n "$rec" ] || { warn "Doorway lane: spend unknown (DOORWAY_BUDGET_SH could not compute)"; return 0; }
+    line="$(R="$rec" W="${DOORWAY_WARN_AT:-0.7}" /usr/bin/python3 -c '
+import json, os
+try:
+    r = json.loads(os.environ["R"]); w = float(os.environ["W"])
+except Exception:
+    raise SystemExit(0)
+p = r.get("pub") or {}
+hot = [c for c in r.get("classes") or [] if float(c.get("pct") or 0) >= w]
+lane = float(p.get("pct") or 0)
+head = "lane $%.2f of $%.0f (%.0f%%)" % (float(p.get("fleetMtdUsd") or 0), float(p.get("capUsd") or 0), lane * 100)
+tail = "".join(" · %s $%.2f/$%.0f%s" % (c["name"], c["spentUsd"], c["capUsd"], " CAPPED" if c.get("capped") else "") for c in hot)
+print(("WARN " if (lane >= w or hot) else "OK ") + head + tail)' 2>/dev/null)"
+    case "$line" in
+        WARN*) warn "Doorway lane spend at/over $(awk -v w="${DOORWAY_WARN_AT:-0.7}" 'BEGIN{printf "%d", w*100}')%: ${line#WARN }" ;;
+        OK*)   pass "Doorway lane: ${line#OK } · ${out#OK — }" ;;
+        *)     warn "Doorway lane: spend record unreadable" ;;
+    esac
+    return 0
+}
+
+check_hook_paths() {
+    # Hook paths must be ANCHORED (mail-640b7f23 B, 2026-11-23). Claude Code
+    # runs a hook command in the session's CURRENT directory, so a relative
+    # "./hooks/pre-tool/01-block-push-main.sh" exits 127 after any `cd` into a
+    # subdir (plan/visual) and every PreToolUse safety rail fails OPEN. Every
+    # hook / statusLine command must start its paths with "$CLAUDE_PROJECT_DIR".
+    # $1 = settings.json. FAIL lists the first offenders; never auto-fixed here
+    # (update_all.sh re-anchors framework entries via json_merge.py).
+    local settings="$1" out
+    [ -f "$settings" ] || return 0
+    command -v python3 >/dev/null 2>&1 || { warn "python3 missing — hook path anchoring not checked"; return 0; }
+    out="$(python3 -I - "$settings" <<'EOF'
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception as e:
+    print("ERR " + str(e)); sys.exit(0)
+rel = re.compile(r'(^|[\s;&|(])(\./|\.\./)?(AI/)?(hooks|scripts)/')
+bad = []
+def walk(v):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k == "command" and isinstance(x, str):
+                # anchored paths ("$CLAUDE_PROJECT_DIR"/hooks/...) follow a "/",
+                # which is not a boundary char, so only relative ones match.
+                if rel.search(x):
+                    bad.append(x)
+            else:
+                walk(x)
+    elif isinstance(v, list):
+        for x in v: walk(x)
+for key in ("hooks", "statusLine"):
+    walk(d.get(key))
+print("BAD %d %s" % (len(bad), " | ".join(bad[:3])) if bad else "OK")
+EOF
+)"
+    case "$out" in
+        OK) pass "Hook commands anchored / myai-hook shimmed (${settings##*/})" ;;
+        ERR*) warn "Hook path check skipped — ${settings##*/} unreadable: ${out#ERR }" ;;
+        BAD*) fail "Relative hook path(s) in ${settings} — hooks fail OPEN after a cd into a subdir: ${out#BAD }. Fix: migrate to \`myai hook\` shims (./scripts/update_all.sh)"; return 1 ;;
+    esac
+    return 0
+}
+
+check_hook_resolution() {
+    # ADR-041 Step 4: verify every hook command in <repo>/.claude/settings.json
+    # resolves cleanly against the installed `ai-management` package AND passes
+    # a headless PreToolUse dry-run probe. FAILs when any hook cannot resolve.
+    # Also WARNs on legacy copied hooks/ or git-tracked volatile hook state.
+    # Seams for tests: HEALTH_MYAI_PKG_ROOT, HEALTH_SKIP_LIVE_PROBE=1.
+    local repo_path="$1" settings="$1/.claude/settings.json" rc=0
+    [ -f "$settings" ] || return 0
+    command -v python3 >/dev/null 2>&1 || { warn "python3 missing — hook resolution check skipped"; return 0; }
+
+    local pkg_root="${HEALTH_MYAI_PKG_ROOT:-}"
+    if [ -z "$pkg_root" ]; then
+        if command -v myai >/dev/null 2>&1; then
+            pkg_root="$(myai root 2>/dev/null || true)"
+        fi
+    fi
+    if [ -z "$pkg_root" ] && [ -f "$REPO_DIR/bin/myai.cjs" ] && [ -d "$REPO_DIR/hooks" ]; then
+        pkg_root="$REPO_DIR"
+    fi
+
+    local out
+    out="$(python3 -I - "$settings" "$repo_path" "${pkg_root:-}" <<'PY'
+import json, os, re, sys
+
+settings_path, repo_path, pkg_root = sys.argv[1:4]
+try:
+    d = json.load(open(settings_path))
+except Exception as e:
+    print("WARN unreadable settings.json: " + str(e))
+    sys.exit(0)
+
+def parse_ver(v):
+    parts = re.sub(r'^v', '', str(v or ''), flags=re.I).split('-')[0].split('.')
+    if len(parts) < 3:
+        return None
+    try:
+        return tuple(int(p) for p in parts[:3])
+    except ValueError:
+        return None
+
+fails = []
+# 0. Installed package integrity: required hook libraries must exist
+if pkg_root:
+    for req_lib in ("framework_resolve.sh", "ai_notes.sh"):
+        if not os.path.isfile(os.path.join(pkg_root, "scripts", "lib", req_lib)):
+            fails.append(f"installed package missing scripts/lib/{req_lib}")
+
+# 1. Version check if $myai_min_version is declared
+min_ver = d.get("$myai_min_version")
+if min_ver and pkg_root and os.path.isfile(os.path.join(pkg_root, "package.json")):
+    try:
+        inst_ver = json.load(open(os.path.join(pkg_root, "package.json"))).get("version", "")
+        pv_inst, pv_min = parse_ver(inst_ver), parse_ver(min_ver)
+        if pv_inst and pv_min and pv_inst < pv_min:
+            fails.append(f"installed ai-management@{inst_ver} < required $myai_min_version {min_ver}")
+    except Exception:
+        pass
+
+HOOK_ALIASES = {"notify-telegram": os.path.join("scripts", "notify-telegram.sh"), "notify-telegram.sh": os.path.join("scripts", "notify-telegram.sh")}
+
+def resolve_myai_hook(name):
+    if not pkg_root:
+        return False
+    if name in HOOK_ALIASES:
+        return os.path.isfile(os.path.join(pkg_root, HOOK_ALIASES[name]))
+    if ".." in name.split("/") or os.path.isabs(name):
+        return False
+    hooks_dir = os.path.join(pkg_root, "hooks")
+    cands = [name] if name.endswith(".sh") else [name, name + ".sh"]
+    for c in cands:
+        if os.path.isfile(os.path.join(hooks_dir, c)):
+            return True
+    return False
+
+checked = 0
+myai_re = re.compile(r'\bmyai\s+hook\b([^;&|\n]*)')
+proj_re = re.compile(r'[\x22\x27]?\$CLAUDE_PROJECT_DIR[\x22\x27]?/(AI/)?(hooks|scripts)/([^\s\x22\x27;&|]+)')
+
+for ev, groups in (d.get("hooks") or {}).items():
+    if not isinstance(groups, list):
+        continue
+    for g in groups:
+        for h in (g.get("hooks") or []):
+            cmd = h.get("command", "")
+            if not isinstance(cmd, str) or not cmd.strip():
+                continue
+            m = myai_re.search(cmd)
+            if m:
+                checked += 1
+                tokens = m.group(1).strip().split()
+                name = None
+                i = 0
+                while i < len(tokens):
+                    t = tokens[i]
+                    if t == "--":
+                        if name is None and i + 1 < len(tokens):
+                            name = tokens[i + 1]
+                        break
+                    if t in ("--timed", "--fail-closed", "--fail-open", "--list"):
+                        i += 1
+                        continue
+                    if t == "--version-check":
+                        i += 2
+                        continue
+                    if t.startswith("--version-check="):
+                        i += 1
+                        continue
+                    if t.startswith("-"):
+                        i += 1
+                        continue
+                    name = t
+                    break
+                if not name:
+                    fails.append(f"{ev}: myai hook missing hook name")
+                elif not resolve_myai_hook(name):
+                    fails.append(f"{ev}: unresolvable myai hook '{name}' (pkg={pkg_root or 'missing'})")
+            else:
+                for pm in proj_re.finditer(cmd):
+                    checked += 1
+                    rel = (pm.group(1) or "") + pm.group(2) + "/" + pm.group(3)
+                    if not os.path.isfile(os.path.join(repo_path, rel)):
+                        fails.append(f"{ev}: missing hook/script target '{rel}' in {repo_path}")
+
+if fails:
+    print("FAIL " + "; ".join(fails[:5]))
+else:
+    print(f"OK {checked}")
+PY
+    )"
+    case "$out" in
+        OK*)
+            pass "Hook resolution verified (${out#OK } hook command(s) resolve in ${pkg_root:-pkg})"
+            ;;
+        WARN*)
+            warn "Hook resolution skipped: ${out#WARN }"
+            ;;
+        FAIL*)
+            fail "Hook resolution FAILED in ${repo_path}: ${out#FAIL }. Fix: npm i -g ai-management@latest && myai doctor"
+            rc=1
+            ;;
+    esac
+
+    # Headless PreToolUse dry-run probe (benign Bash payload — every probed
+    # Tier-1 Bash safety hook must exit 0; catches missing ai_notes.sh / missing myai)
+    if [ "$rc" -eq 0 ] && [ "${HEALTH_SKIP_LIVE_PROBE:-0}" != "1" ]; then
+        local probe_cmds="" probe_cmd="" probe_count=0 probe_failed=0
+        probe_cmds="$(python3 -I - "$settings" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+seen = set()
+for g in d.get("hooks", {}).get("PreToolUse", []):
+    if "Bash" in (g.get("matcher") or ""):
+        for h in g.get("hooks", []):
+            c = h.get("command", "")
+            for key in ("01-block-push-main", "18-ai-notes-guard"):
+                if key in c and key not in seen:
+                    seen.add(key)
+                    print(c)
+PY
+        )"
+        while IFS= read -r probe_cmd; do
+            [ -n "$probe_cmd" ] || continue
+            probe_count=$((probe_count + 1))
+            local probe_out="" probe_rc=0
+            probe_out="$(cd "$repo_path" && printf '{"tool_name":"Bash","cwd":"%s","tool_input":{"command":"git status"}}' "$repo_path" \
+                | env CLAUDE_PROJECT_DIR="$repo_path" PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" /bin/sh -c "$probe_cmd" 2>&1)" || probe_rc=$?
+            if [ "$probe_rc" -ne 0 ]; then
+                fail "Headless PreToolUse hook probe FAILED (rc=${probe_rc}): $(printf '%s' "$probe_out" | head -1). Fix: npm i -g ai-management@latest && myai doctor"
+                probe_failed=1
+                rc=1
+            fi
+        done <<< "$probe_cmds"
+        if [ "$probe_count" -gt 0 ] && [ "$probe_failed" -eq 0 ]; then
+            pass "Headless PreToolUse hook probe passed (${probe_count} safety hook(s))"
+        fi
+    fi
+
+    # Non-master repos: warn on legacy copied hooks/ or AI/hooks/
+    if [ "$repo_path" != "$REPO_DIR" ]; then
+        if [ -d "$repo_path/hooks" ] || [ -d "$repo_path/AI/hooks" ]; then
+            warn "Legacy copied hooks directory present in ${repo_path} — run ./scripts/update_all.sh to migrate to myai hook shims"
+        fi
+    fi
+
+    # Warn if volatile hook runtime state files are tracked in git
+    if [ -d "$repo_path/.git" ]; then
+        local tracked_volatile=""
+        tracked_volatile="$(git -C "$repo_path" ls-files -- \
+            'AI/state/.hook-timing.log*' 'AI/state/.session-metrics*' 'AI/state/.telegram-active-host' \
+            'state/.hook-timing.log*' 'state/.session-metrics*' 'state/.telegram-active-host' 2>/dev/null || true)"
+        if [ -n "$tracked_volatile" ]; then
+            warn "Tracked volatile hook state file(s): $(printf '%s' "$tracked_volatile" | tr '\n' ' ') — untrack with git rm --cached and run ./scripts/update_all.sh"
+        fi
+    fi
+
+    return "$rc"
 }
 
 check_master() {
@@ -374,6 +734,13 @@ check_master() {
 
     # AI_RULES §11a — vercel.json in the Vercel project's Root Directory
     check_vercel_root_placement "$repo_path" || ((repo_fail++))
+    check_vercel_git_link "$repo_path" || ((repo_fail++))
+
+    # AI_RULES §23 — the decider (personal) holds the swarm-coordinator badge, never the router
+    check_swarm_rule "$repo_path" || ((repo_fail++))
+    check_doorway_lane "$repo_path" || ((repo_fail++))
+    check_hook_paths "$repo_path/.claude/settings.json" || ((repo_fail++))
+    check_hook_resolution "$repo_path" || ((repo_fail++))
 
     return $repo_fail
 }
@@ -416,6 +783,9 @@ check_kernel_repo() {
     else
         warn "Not a git repository"
     fi
+
+    check_hook_paths "$repo_path/.claude/settings.json" || return 1
+    check_hook_resolution "$repo_path" || return 1
 
     return 0
 }
@@ -606,6 +976,7 @@ check_repo() {
 
     # 14. AI_RULES §11a — vercel.json in the Vercel project's Root Directory
     check_vercel_root_placement "$repo_path" || ((repo_fail++))
+    check_vercel_git_link "$repo_path" || ((repo_fail++))
 
     # 15. AI_RULES §21 — self-hosted runners only outside exempt orgs (config/hosted_runner_orgs.txt).
     #     A hosted ubuntu/windows/macos runner on a repo outside the exempt org
@@ -635,7 +1006,7 @@ check_repo() {
     #      runner, master repo only, and only on a host that has runner slots.
     #      A down/offline runner warns; it never fails the repo.
     if [ "$repo_path" = "$REPO_DIR" ] && [ -f "$SCRIPT_DIR/runner_selfhosted.sh" ] \
-       && [ -f "${MYAI_HOME:-$HOME/.myai}/runners/slots.$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')" ]; then
+       && [ -f "$(myai_state_home)/runners/slots.$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')" ]; then
         local _rl
         while IFS= read -r _rl; do
             case "$_rl" in
@@ -645,7 +1016,84 @@ check_repo() {
         done <<< "$(bash "$SCRIPT_DIR/runner_selfhosted.sh" check 2>&1)"
     fi
 
+    # 15c. Runner naming (operator order 2026-11-27): every runner container is
+    #      a service named for its app (gh-runner-<app>[-N]) in project myai.
+    #      FAIL on one outside myai, a numbered service (gh-runner-<n>) or the
+    #      pre-slot `gh-runner`, and on a docker-compose.yml whose runner
+    #      services (docker-compose.override.yml) drifted from config/gh_runners.txt. Master repo only.
+    if [ "$repo_path" = "$REPO_DIR" ] && [ -f "$SCRIPT_DIR/runner_selfhosted.sh" ]; then
+        if [ -f "$SCRIPT_DIR/gen_runner_services.sh" ]; then
+            if bash "$SCRIPT_DIR/gen_runner_services.sh" --check >/dev/null 2>&1; then
+                pass "runner services in docker-compose.override.yml match config/gh_runners.txt"
+            else
+                fail "runner services in docker-compose.override.yml drifted from config/gh_runners.txt. Fix: scripts/gen_runner_services.sh && commit"
+                ((repo_fail++))
+            fi
+        fi
+        if docker info >/dev/null 2>&1; then
+            local _ra _ra_fail=0
+            while IFS= read -r _ra; do
+                case "$_ra" in
+                    "OK   "*) pass "runner naming: ${_ra#OK   }" ;;
+                    "FAIL "*) fail "runner naming: ${_ra#FAIL }"; _ra_fail=1 ;;
+                esac
+            done <<< "$(bash "$SCRIPT_DIR/runner_selfhosted.sh" audit 2>&1)"
+            [ "$_ra_fail" = 1 ] && ((repo_fail++))
+        fi
+    fi
+
+    # 16. AI notes (§22, operator HARD RULE 2026-11-11): a public or
+    #     guarded-org repo must ignore AI/ + the notes files and track none.
+    #     Never auto-fixed — the fix is a chore PR (scripts/ai_notes_chore.sh).
+    if declare -F ai_notes_check_repo >/dev/null 2>&1; then
+        local _an
+        while IFS= read -r _an; do
+            case "$_an" in
+                "PASS "*) pass "AI notes (§22): ${_an#PASS }" ;;
+                "FAIL "*) fail "AI notes (§22): ${_an#FAIL }"; repo_fail=1 ;;
+                "FIX  "*) echo "      fix: ${_an#FIX  }" ;;
+            esac
+        done <<< "$(ai_notes_check_repo "$repo_path" 2>/dev/null)"
+    fi
+
+    # 17. Hook paths anchored / myai-hook shimmed, and every hook resolves cleanly (ADR-041).
+    check_hook_paths "$repo_path/.claude/settings.json" || repo_fail=1
+    check_hook_resolution "$repo_path" || repo_fail=1
+
+    # 18. Propagated script libs (update_all.sh FRAMEWORK_LIBS) present and
+    #     current. A missing lib breaks the propagated scripts that source it
+    #     (skyscrawl remote_fleet.sh, 2026-11-27) → FAIL; a stale one → WARN.
+    check_framework_libs "$repo_path" || repo_fail=1
+
     return $repo_fail
+}
+
+# check_framework_libs REPO_PATH — compare <repo>/AI/scripts/lib/<lib> with
+# master for every lib in update_all.sh's FRAMEWORK_LIBS (the manifest's single
+# line is parsed, never duplicated here). Skipped for the master repo itself.
+check_framework_libs() {
+    local repo_path="$1" line lib missing="" stale="" ua="$SCRIPT_DIR/update_all.sh"
+    [ "$repo_path" != "$REPO_DIR" ] || return 0
+    [ -d "$repo_path/AI/scripts" ] || return 0
+    line="$(grep -E '^FRAMEWORK_LIBS=\(' "$ua" 2>/dev/null | head -1)"
+    line="${line#FRAMEWORK_LIBS=(}"; line="${line%)}"
+    [ -n "$line" ] || { warn "framework libs: FRAMEWORK_LIBS not found in update_all.sh"; return 0; }
+    for lib in $line; do
+        [ -f "$REPO_DIR/scripts/lib/$lib" ] || continue
+        if [ ! -f "$repo_path/AI/scripts/lib/$lib" ]; then
+            missing="$missing $lib"
+        elif ! cmp -s "$REPO_DIR/scripts/lib/$lib" "$repo_path/AI/scripts/lib/$lib"; then
+            stale="$stale $lib"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        fail "framework libs missing in AI/scripts/lib/:$missing — run ./scripts/update_all.sh"
+    fi
+    if [ -n "$stale" ]; then
+        warn "framework libs stale vs master in AI/scripts/lib/:$stale — run ./scripts/update_all.sh"
+    fi
+    if [ -z "$missing$stale" ]; then pass "framework libs present and current in AI/scripts/lib/"; fi
+    [ -z "$missing" ]
 }
 
 # ─── Main ───
@@ -657,6 +1105,41 @@ echo -e "${CYAN}╚════════════════════�
 
 # Multi-Org Auth check (non-fatal, runs before repo checks)
 check_org_health
+
+# Installed myai CLI capability (host-level, once — not per repo). Hook shims
+# fall back to running hook scripts directly when the CLI lacks `hook`, so this
+# is a WARN, never a FAIL (mail-2950239b).
+check_myai_cli_cap() {
+    [ -f "$REPO_DIR/scripts/lib/myai_cli_cap.sh" ] || return 0
+    # shellcheck source=lib/myai_cli_cap.sh
+    . "$REPO_DIR/scripts/lib/myai_cli_cap.sh"
+    local st
+    st="$(MYAI_CLI_CAP_BIN="${HEALTH_MYAI_BIN:-${MYAI_CLI_CAP_BIN:-}}" myai_cli_cap_status)"
+    case "$st" in
+        ok*) pass "myai CLI has \`hook\` (${st#ok })" ;;
+        lacks*) warn "installed myai CLI lacks \`hook\` (${st#lacks }) — hook shims fall back to running hook scripts directly. Fix: $(myai_cli_cap_fix "$REPO_DIR")" ;;
+        *) warn "myai CLI not on PATH — hook shims fall back to running hook scripts directly. Fix: $(myai_cli_cap_fix "$REPO_DIR")" ;;
+    esac
+}
+echo -e "\n${YELLOW}── myai CLI ──${NC}"
+check_myai_cli_cap
+
+# Operator names (2026-11-27): the checkout's config/operator_defaults.conf must
+# match the copy in the myai state home, or hooks run from the npm package fall
+# back to neutral names and drop the AI-notes guard for AI_NOTES_GUARDED_OWNERS
+# (AI_RULES §22). Fix: bash scripts/operator_defaults_converge.sh.
+check_operator_defaults() {
+    local cv="$SCRIPT_DIR/operator_defaults_converge.sh" out rc=0
+    [ -f "$cv" ] || return 0
+    out="$(bash "$cv" --check 2>&1 | tail -1)" || rc=$?
+    case "$rc" in
+        0) pass "${out#operator defaults: }" ;;
+        20) warn "operator defaults: ${out#operator defaults: } (fix: bash scripts/operator_defaults_converge.sh)" ;;
+        *) warn "operator defaults: check failed — $out" ;;
+    esac
+}
+echo -e "\n${YELLOW}── Operator defaults ──${NC}"
+check_operator_defaults
 
 if [ -n "$1" ]; then
     # Check single target
@@ -675,6 +1158,19 @@ else
     ((TOTAL_REPOS++))
     check_master "$REPO_DIR"
     [ $? -eq 0 ] && ((REPOS_HEALTHY++))
+
+    # Roster onboarding (2026-11-26): every managed_repos.txt repo carries AI/
+    # + CLAUDE.md. One line per repo, ahead of the per-repo walk below.
+    echo -e "\n${YELLOW}── Roster onboarded (AI/ + CLAUDE.md) ──${NC}"
+    if [ -x "$SCRIPT_DIR/check_roster_onboarded.sh" ]; then
+        while IFS= read -r _ro; do
+            case "$_ro" in
+                "PASS "*) pass "onboarded: ${_ro#PASS }" ;;
+                "FAIL "*) fail "not onboarded: ${_ro#FAIL }" ;;
+                "SKIP "*) echo -e "  · ${_ro#SKIP }" ;;
+            esac
+        done <<< "$(MANAGED_REPOS_FILE="${MANAGED_REPOS_FILE:-$TRACKING_FILE}" "$SCRIPT_DIR/check_roster_onboarded.sh" 2>/dev/null)"
+    fi
 
     echo -e "\n${YELLOW}── Managed Repositories ──${NC}"
     while IFS= read -r repo_path || [ -n "$repo_path" ]; do

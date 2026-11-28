@@ -300,6 +300,47 @@ restart cycle delay, there is no live re-connect swap (explicitly out of
 scope, see MONGO_MIRROR.md's "Scope note") — the gateway restart above is the
 only exit path.
 
+### 3b. Atlas down for long → keep mail + tasks WRITABLE (`MYAI_DB_FAILOVER_WRITABLE`)
+
+Read-only failover leaves every lane on the Mac unable to send mail. Seen
+2026-11-02: the office firewall blocks **outbound TCP 27017**, so Atlas was
+unreachable for days. The Atlas allowlist already holds `0.0.0.0/0`, and the
+driver's "IP isn't whitelisted" text appears for any connection failure.
+Confirm with `nc -z -G 5 portquiz.net 27017` before touching the allowlist.
+
+Since 2026-11-24 this is the code default: with `MYAI_DB_FAILOVER=local` and
+no further line, `mailbox_messages`, `tasks`, `keyed_leases` and
+`recurring_tasks` stay writable. To add more collections, list them in
+`AI/.env` (they are added to the defaults), then `docker compose up -d gateway`
+(master checkout only):
+
+```bash
+MYAI_DB_FAILOVER_WRITABLE=handoffs,repocards,workstreams,plan_docs,vectors
+```
+
+`MYAI_DB_FAILOVER_WRITABLE=none` makes the failover fully read-only again.
+Only the named collections accept writes; everything else stays read-only.
+Every allowed write is recorded in the local `failover_journal` collection
+(`at`, `collection`, `op`, `ids` or `filter`). The gateway logs the list at
+error level on boot.
+
+**What has to be reconciled once Atlas is back.** Do this BEFORE the next
+`myai mirror` run, which copies Atlas → local and would hide the local writes:
+
+1. The local mirror is only as fresh as its last mirror run, so mail/tasks
+   written in Atlas by OTHER Macs during the outage are missing locally, and
+   local writes are missing in Atlas. Ids never collide (UUID message/task ids).
+2. Upsert to Atlas every doc in a writable collection (`mailbox_messages`,
+   `tasks`, `keyed_leases`, `recurring_tasks`, plus any you added) whose `updatedAt` ≥
+   `failover.activatedAt` (from `/health/deep`), matched by `_id`.
+3. Apply every `deleteOne`/`deleteMany`/`findOneAndDelete` entry in
+   `failover_journal` to Atlas with its recorded `filter`.
+4. A task claimed on both sides during the outage (same task, different
+   claimant) needs a human look: the Atlas copy's `updatedAt` wins by default.
+5. Remove both `MYAI_DB_FAILOVER*` lines, restart the gateway, confirm
+   `/health/deep` shows `"status": "up"` with no failover block, then drop the
+   local `failover_journal` collection.
+
 ---
 
 ## 4. Blocked/review task pileups → `reconcile_review_tasks.sh`
@@ -1079,3 +1120,103 @@ folders, VM disks, swap and caches under "System Data": Docker's VM disk
 (`xcrun simctl runtime list`), Ollama models (`~/.ollama`), swap (APFS `VM`
 volume — cleared by a restart), the Claude desktop VM bundle, `~/Library/Caches`.
 `diskutil apfs list` shows the volume sizes.
+
+---
+
+## 12. API-billed doorway lane: spend spike or holding the badge
+
+**Symptom.** One of:
+- `health_check.sh` WARNs that the doorway lane's spend is at or over 70% of its cap, or a spend class shows `CAPPED`;
+- scheduled jobs routed to the doorway lane stop producing their mail;
+- `health_check.sh` FAILs with a doorway-lane rule breach (RED).
+
+**Verify** (read-only):
+
+```bash
+./scripts/swarm_master.sh doorway-check       # OK / RED (badge or watcher) / WARN (gateway down)
+```
+
+**Fix, by cause.**
+1. **A spend class is capped.** This is working as designed: its jobs decline the doorway lane and use the free chain, or wait. A cap change is an operator decision made through a PR into `test`.
+2. **Spend spike in one class.** Find the job in the operator's budget report, then pause just that recurring template (`recurring_tasks_update` with `enabled:false`). Re-enable after the cause is fixed.
+3. **The doorway lane holds `swarm-coordinator` while the decider or heavy lane is live, or runs a mail watcher.** Release from inside the doorway lane: `./scripts/swarm_master.sh release`, then stop the watcher task. The decider's hold-loop (hook 38) takes the badge back on its next tick.
+
+**Confirm.** `doorway-check` prints `OK`; `health_check.sh` has no doorway FAIL.
+
+The budget tooling (caps, class report, recurring-job registration) is operator-specific and is documented in `documentation/operator/`, which is not shipped.
+
+---
+
+## 13. Boot RED on `code check` + `shell suites` with no real failure → the host free-RAM guard killed them
+
+**Symptom:** `BOOT_REPORT.<host>.md` shows `FAIL code check (local-ci --dry-run)`
+cut off at the `[Shellcheck]` header, and `FAIL shell suites (run_all)` with no
+summary line, both run well inside the boot's time budget. `boot.err` shows
+`Terminated: 15 … run_all.sh`. Run on its own, the suite passes. On
+the home Mac this happened on every boot from 2026-11-13 to 2026-11-15.
+
+**Cause.** The host guard `app.myai.ram-guard` (`scripts/ram_guard.sh`, every
+60s) keeps free RAM above a floor. Its last shedding step is
+`pkill -f vitest|shellcheck|scripts/tests/run_all.sh|local-ci.sh`. With the
+floor at 50% and the Mac sitting at 30–40% free, it killed the boot's checks
+about a minute after they started. Confirm:
+```bash
+grep 'pkill' ~/.myai/logs/ram-guard.log | tail     # times line up with the boot's code check
+```
+
+**Fix (in place since 2026-11-15).** The guard skips the test-process step while
+`scripts/morning_boot.sh` is running (log: `tests kept: morning_boot running`;
+containers are still shed). The default floor is **30% free**, so it can use up
+to 70% (operator 2026-11-15). Install or refresh it from git, never by hand:
+```bash
+scripts/setup_ram_guard.sh status            # current? loaded? floor? last log line
+scripts/setup_ram_guard.sh install           # idempotent; RAM_GUARD_MIN_FREE=<n> sets the floor
+scripts/setup_ram_guard.sh uninstall         # unload + remove the agent
+```
+A hand-run `run_all`/local-ci is still killed while free RAM is under the floor.
+Check `memory_pressure | grep 'free percentage'` first, and run one suite at a time.
+
+---
+
+## 14. Missing `myai` CLI or unresolvable hook → Tier 1 safety hooks fail closed (`exit 2`)
+
+**Symptom:** Tool calls (typically `Bash`, `Edit`, `Write`, or GitHub MCP writes) are blocked with `exit 2` and one of:
+- `BLOCKED: myai CLI not found on PATH — safety hook <name> cannot run. Reinstall: npm i -g ai-management@latest && myai doctor`
+- `BLOCKED: myai hook '<name>' not found in installed ai-management@<ver> ...`
+- `BLOCKED: AI notes guard (AI_RULES §22) cannot find scripts/lib/ai_notes.sh in the installed myai package ...`
+- `scripts/health_check.sh` or `myai doctor` reports `FAIL` on `hook resolution` or `Headless PreToolUse hook probe FAILED`.
+
+**Why (ADR-041):** Every repository runs its hooks exclusively from the globally installed `ai-management` (`myai`) npm package — there are no per-repo `AI/hooks/` copies or master-checkout fallbacks. Tier 1 safety rails (`01–05`, `16`, `18`) intentionally fail closed (`exit 2`) when `myai` is absent, outdated, or missing a library so a broken install never silently disables safety checks.
+
+**Verify (read-only):**
+```bash
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v myai
+myai --version
+myai root
+myai hook --list | head -20
+myai doctor
+```
+
+**Fix (copy-pasteable):**
+1. Reinstall or upgrade the global package from the npm registry (per `AI_RULES.md` §19, registry-only; never `npm link` a local checkout):
+   ```bash
+   npm i -g ai-management@latest && myai doctor
+   ```
+2. If `myai` is installed in a non-standard global prefix not on hook shells' PATH, ensure `~/.local/bin`, `/opt/homebrew/bin`, or `/usr/local/bin` contains the `myai` shim (or run `myai setup --machine` to repair the prefix).
+3. If a managed repository still holds stale `.claude/settings.json` hook commands or legacy `hooks/` copies, refresh its shims from the master repo:
+   ```bash
+   ./scripts/update_all.sh
+   ```
+
+**Confirm:**
+```bash
+myai doctor
+myai hook --version-check 0.10.1
+./scripts/health_check.sh /path/to/repo
+```
+All three must exit `0` with `hook resolution` OK and `Headless PreToolUse hook probe passed`.
+
+**Rollback:** Do **not** work around a broken install by copying hook scripts back into `AI/hooks/` or `AI/scripts/lib/` — that violates `AI_RULES.md` §24 and reintroduces drift. If a newly published `ai-management` release itself has a packaging defect, pin the previous known-good registry version:
+```bash
+npm i -g ai-management@<previous-version> && myai doctor
+```

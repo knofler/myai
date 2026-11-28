@@ -8,6 +8,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-11-27
+
+The release of everything merged since 0.10.1: 48 PRs, shipped to prod in #851.
+
+### Added
+
+- **Self-hosted runners named by app.** Runner services are now `gh-runner-<app>[-N]` in compose project `myai`. `runner_selfhosted.sh` gains `audit`, `rename`, `drain` and `undrain`, and `up` restores drained labels. `health_check.sh` fails a numbered or out-of-project runner. Host runner budget and capacity changes: up to 16 slots per host (#846, #847, #849, #850, #823, #830).
+- **local-ci per-repo opt-out** and an own-gate (`cmd:`) mode (#848).
+- **"Give it a brain"**: a bring-your-own AI key and model blueprint service. The key stays in the browser, and the app falls back to built-in behaviour without one (#820, #824).
+- **Verified wrap handover v2.** Adds a re-verify at boot, a gateway access check, a TEST DRIFT section, and "test ahead of main" under OPERATOR GO (#810–#813, #825).
+- **Boot**: a mandatory roll call, a master home-Mac sync, and a peer master check across both Macs. Also a fleet terminals launcher and Docker auto-start (#800, #807, #834).
+- **Mail routing to the decider**: OPERATOR DIRECTIVE relays, fleet-pattern proposals, handover follow-ups, operator-requested lane notes, and roll-call replies (#809, #816, #818, #836, #838).
+- **Auth0 provisioner** (dry run first; currently on hold for rollout). It adopts existing apps by name, only ever adds URLs, and includes blueprint sign-in (#805, #806, #822, #831).
+- **Token-free keep-warm pinger** for SignDoc (#827). The llm blueprint now runs `init_ai.sh`, which is now public-safe (#826).
+
+### Fixed
+
+- **local-ci**: finds monorepo apps and never passes when there is no `package.json` (#844). A missing tenant-scoping check now SKIPs (#802).
+- **Vercel**: the deploy gate is deny-by-default (`"**": false`) across the fleet (#821). The gate guard flags only repos linked to a real Vercel project (#833).
+- **Hooks**: shims fall back to the hook script when the `myai` CLI lacks `hook` (#799). `ship_lock` no longer treats a failed PR lookup as a wrong base (#817).
+- **MCP bridge**: picks the gateway up live after an offline spawn (#841).
+- **Propagation**: every propagated script now carries the libs it sources (#843).
+- **Offsite backups**: the legacy archive check no longer fails under pipefail (#842).
+- **Swarm**: the museum backup doorway forwards lane mail and never asks the operator (#803).
+- **Auth0**: env-value quoting, a persistent temp dir, and the per-app ports (#814, #815, #819, #829).
+
+### Tests and CI
+
+- Hermetic museum E2E suite with a docs-drift guard (#798). Deterministic mail-router freshness (#801). Hermetic boot suites (#837).
+- Artifact uploads are kept for 3 days and never fail a job (#808).
+
+### Security
+
+- **Offsite backups are now tamper-evident (ADR-038 amendment, format v1).** `scripts/offsite_backup.sh` writes authenticated objects: AES-256-CBC with an HMAC-SHA256 tag over the whole object (encrypt-then-MAC), with separate encryption and MAC keys: PBKDF2-HMAC-SHA256 (600 000 iterations, per-object salt) followed by an HKDF-SHA256 split. The tag is verified in the same single read that stages the ciphertext. The object carries a `MYAIOFB` header and a format version byte.
+  - A wrong passphrase, any modified byte or a truncated object now fails **before anything is decrypted or written**. Before, a wrong passphrase could "decrypt" about 1 time in 256 and was only caught by the archive check (#651).
+  - `--fetch` and `offsite_restore_drill.sh` still restore older (`Salted__`) objects, accepted only as a valid myai-backup archive. New objects are always the v1 format. An unknown format version is refused. The design was independently reviewed before merge.
+  - New shared library `scripts/lib/offsite_crypt.sh`. The offsite leg now also needs `python3` (stdlib only). Objects work across OpenSSL 3 and macOS LibreSSL in both directions.
+
 ## [0.10.1] — 2026-10-27
 
 Patch for the upgrade-path bugs found right after 0.10.0, a doctor false

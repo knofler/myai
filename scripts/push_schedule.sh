@@ -33,7 +33,28 @@ GATEWAY_MCP=${GATEWAY_MCP:-http://localhost:3100/mcp}
 # Override with GATEWAY_HTTP_PORT / GATEWAY_HEALTH_BASE.
 GATEWAY_HTTP_PORT=${GATEWAY_HTTP_PORT:-3200}
 GATEWAY_HEALTH_BASE=${GATEWAY_HEALTH_BASE:-$(printf '%s' "${GATEWAY_MCP%/mcp}" | sed -E "s#:[0-9]+\$#:${GATEWAY_HTTP_PORT}#")}
-. "$(dirname "$0")/lib/gateway.sh" 2>/dev/null || GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
+# Token. Remember whether the CALLER set it, so the fallback below never
+# overrides an explicit choice.
+_GW_DEV_TOKEN=myai-local-bridge-dev
+if [ -n "${GATEWAY_LOCAL_TOKEN:-}" ]; then GATEWAY_TOKEN_SOURCE="caller env"; else GATEWAY_TOKEN_SOURCE=""; fi
+. "$(dirname "$0")/lib/gateway.sh" 2>/dev/null || GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-$_GW_DEV_TOKEN}"
+# Fallback for a stale lib copy. Repos whose AI/ folder is git-ignored keep an
+# old AI/scripts/lib/gateway.sh that predates the ~/.myai/.env candidate, so it
+# resolved to the dev placeholder and every MCP call 401'd (azure-console,
+# 2026-11-24). This script re-checks the machine-local stores itself, so
+# refreshing this one file is enough to fix such a repo.
+if [ -z "$GATEWAY_TOKEN_SOURCE" ]; then
+    GATEWAY_TOKEN_SOURCE="gateway lib"
+    if [ -z "${GATEWAY_LOCAL_TOKEN:-}" ] || [ "$GATEWAY_LOCAL_TOKEN" = "$_GW_DEV_TOKEN" ]; then
+        GATEWAY_LOCAL_TOKEN="$_GW_DEV_TOKEN"; GATEWAY_TOKEN_SOURCE="dev default"
+        for _envf in "${MYAI_ENV_FILE:-}" "$HOME/.myai/.env" "${MYAI_STANDALONE_DIR:-$HOME/.myai/standalone}/.env"; do
+            if [ -z "$_envf" ] || [ ! -f "$_envf" ]; then continue; fi
+            _t="$(grep -E '^GATEWAY_LOCAL_TOKEN=' "$_envf" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'\''' | xargs 2>/dev/null || true)"
+            if [ -n "$_t" ]; then GATEWAY_LOCAL_TOKEN="$_t"; GATEWAY_TOKEN_SOURCE="$_envf"; break; fi
+        done
+    fi
+fi
+export GATEWAY_LOCAL_TOKEN
 FORCE=false; [ "${1:-}" = "--force" ] && FORCE=true
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
@@ -69,10 +90,62 @@ fi
 # `curl -sf` against it never trips even when ingested tasks would silently
 # vanish into a broken store (2026-07-06 localhost:27017-misdirection
 # incident). /health/deep actually pings Mongo and returns non-2xx when down.
-_deep_rc=0
-_deep="$(curl -s -m 8 -w '\n%{http_code}' "${GATEWAY_HEALTH_BASE}/health/deep" 2>/dev/null)" || _deep_rc=$?
-_deep_status="${_deep##*$'\n'}"
-_deep_body="${_deep%$'\n'*}"
+#
+# Not every gateway serves /health/deep on the same port: the compose stack has
+# it on the HTTP port (3200), others on the MCP port, and some only expose
+# /mcp + the shallow /health (404 on both, azure-console 2026-11-24). So try
+# the HTTP base, then the MCP base. If both 404, fall back to the health_status
+# MCP tool, which every gateway has and which reports mongodb.connected.
+_deep_probe() {  # $1 = base URL → sets _deep_rc / _deep_status / _deep_body
+    _deep_rc=0
+    _deep="$(curl -s -m 8 -w '\n%{http_code}' "$1/health/deep" 2>/dev/null)" || _deep_rc=$?
+    _deep_status="${_deep##*$'\n'}"
+    _deep_body="${_deep%$'\n'*}"
+}
+_deep_probe "$GATEWAY_HEALTH_BASE"
+_mcp_base="${GATEWAY_MCP%/mcp}"
+if [ $_deep_rc -eq 0 ] && [ "$_deep_status" = "404" ] && [ "$_mcp_base" != "$GATEWAY_HEALTH_BASE" ]; then
+    _deep_probe "$_mcp_base"
+fi
+_deep_missing=false
+[ $_deep_rc -eq 0 ] && [ "$_deep_status" = "404" ] && _deep_missing=true
+
+# Auth preflight plus the Mongo check when /health/deep does not exist: one
+# health_status tools/call over MCP with the token. A 401/403 here used to show
+# up later as an opaque ingest failure; name the token's source (never its value).
+_hs_rc=0
+_hs="$(curl -s -m 8 -w '\n%{http_code}' -X POST "$GATEWAY_MCP" \
+    -H 'content-type: application/json' \
+    -H "x-gateway-local-token: $GATEWAY_LOCAL_TOKEN" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health_status","arguments":{}}}' 2>/dev/null)" || _hs_rc=$?
+_hs_status="${_hs##*$'\n'}"
+_hs_body="${_hs%$'\n'*}"
+if [ $_hs_rc -ne 0 ] || [ -z "$_hs_status" ] || [ "$_hs_status" = "000" ]; then
+    if [ "$_deep_missing" = true ] || [ $_deep_rc -ne 0 ] || [ -z "$_deep_status" ]; then
+        echo "✗ gateway not reachable at $GATEWAY_MCP — cannot push schedule (run on the gateway Mac)"; exit 0
+    fi
+fi
+if [ "$_hs_status" = "401" ] || [ "$_hs_status" = "403" ]; then
+    echo "✗ gateway rejected the local token (HTTP $_hs_status) at $GATEWAY_MCP — token source: $GATEWAY_TOKEN_SOURCE." >&2
+    echo "  Put the gateway's GATEWAY_LOCAL_TOKEN in ~/.myai/.env (or set MYAI_ENV_FILE), then re-run." >&2
+    exit 1
+fi
+if [ "$_deep_missing" = true ]; then
+    _mongo_conn="$(printf '%s' "$_hs_body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    t = json.loads(d["result"]["content"][0]["text"])
+    print("up" if t.get("mongodb", {}).get("connected") else "down")
+except Exception:
+    print("unknown")
+' 2>/dev/null || echo unknown)"
+    if [ "$_mongo_conn" != "up" ]; then
+        echo "✗ gateway is unhealthy (no /health/deep; health_status HTTP $_hs_status, mongodb=$_mongo_conn) — refusing to ingest a schedule that would silently vanish." >&2
+        exit 1
+    fi
+    _deep_status=200
+fi
 if [ $_deep_rc -ne 0 ] || [ -z "$_deep_status" ]; then
     echo "✗ gateway not reachable at $GATEWAY_MCP — cannot push schedule (run on the gateway Mac)"; exit 0
 fi

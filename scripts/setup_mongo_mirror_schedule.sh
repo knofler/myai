@@ -22,10 +22,14 @@
 # Each mirror run records its outcome in $MYAI_HOME/mongo-mirror.last, which
 # `myai doctor` surfaces as the "mongo mirror schedule" check. bash 3.2-safe.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 MIRROR="$SCRIPT_DIR/mongo_mirror.sh"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LOG_DIR="$MYAI_HOME/logs"
 LAST_RUN_FILE="$MYAI_HOME/mongo-mirror.last"
 

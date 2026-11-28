@@ -27,12 +27,16 @@
 # Env overrides (tests): FLEET_ROLES_FILE, FLEET_HOST, FLEET_ROLE_FILE, FLEET_NOW.
 # Tests: scripts/tests/test_fleet_role.sh
 
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 _fr_here() { cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd; }
 FLEET_LIB_DIR="$(_fr_here)"
 
 fleet_roles_file() { printf '%s' "${FLEET_ROLES_FILE:-$FLEET_LIB_DIR/../../config/fleet_roles.txt}"; }
 fleet_host() { printf '%s' "${FLEET_HOST:-$(hostname -s 2>/dev/null)}" | tr '[:upper:]' '[:lower:]'; }
-fleet_role_file() { printf '%s' "${FLEET_ROLE_FILE:-${MYAI_HOME:-$HOME/.myai}/role}"; }
+fleet_role_file() { printf '%s' "${FLEET_ROLE_FILE:-$(myai_state_home)/role}"; }
 
 # _fr_lines <directive> → the matching lines' fields after the directive.
 _fr_lines() {

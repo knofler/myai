@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { brainRemoteUrl, brainSyncPull, brainSyncWarning, isBrainRepo, myaiHome, resolveBrainDir, sha8, slugify, writeAtom } from './brain.js';
+import { brainRemoteUrl, brainSyncPull, brainSyncWarning, isBrainRepo, myaiHome, netGitReason, resolveBrainDir, sha8, slugify, writeAtom } from './brain.js';
 import type { BrainLogEntry } from './brain.js';
 import { recordDeltaDegrade } from './brain-health.js';
 import { SYSTEM_CONTEXT } from './tenant-context.js';
@@ -1618,7 +1618,7 @@ export interface BrainReconcileResult {
   /** How the two mains were brought together. */
   strategy?: 'up-to-date' | 'push' | 'ff' | 'merge';
   /** Why reconcile could not run to completion (absent on success). */
-  reason?: 'no-brain' | 'no-remote' | 'offline' | 'not-on-main' | 'dirty';
+  reason?: 'no-brain' | 'no-remote' | 'offline' | 'delegated' | 'not-on-main' | 'dirty';
   /** Compiled artifacts that conflicted and were deterministically re-distilled. */
   resolvedArtifacts?: string[];
   /** Namespaces re-distilled to canonical form after a divergent merge. */
@@ -1654,7 +1654,9 @@ export function reconcileMain(env: NodeJS.ProcessEnv = process.env): BrainReconc
   // Bounded fetch of all refs — offline stays first-class (BRAIN_OFFLINE.md).
   // Fetch WITHOUT a refspec so a brand-new empty remote (no main yet) succeeds
   // with nothing rather than erroring; origin/main is still populated when it exists.
-  if (!netGitOk(dir, 'fetch', '-q', 'origin')) return { reconciled: false, reason: 'offline' };
+  // 'delegated' = no git transport here by design (the gateway); the host pushes.
+  const fetched = netGitReason(dir, env, 'fetch', '-q', 'origin');
+  if (fetched !== 'ok') return { reconciled: false, reason: fetched };
 
   const local = git(dir, 'rev-parse', 'main');
   // A brand-new remote may have no main yet → our push seeds it.

@@ -161,6 +161,14 @@ export const AUDIT_ACTIONS = [
   // tell / ack / release_claim / handoff / stop_swarm — one row per attempt,
   // refused or done, with the verified dashboard sign-in in `detail.operator`.
   'swarm.action',
+  // Workstreams (workstreams/store.ts): a lane rewording/advancing a stream
+  // (upsert) and an auto-captured event landing on one (touch).
+  'workstream.upsert',
+  'workstream.touch',
+  // Plans (plans/store.ts): a lane setting a plan/mock (upsert) and the host's
+  // plan-file import (sync — one row per repo sync that changed something).
+  'plan_doc.upsert',
+  'plan_doc.sync',
 ] as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

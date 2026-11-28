@@ -9,7 +9,8 @@
 #   handoff_append.sh --action "<line>" [--file …]
 #       inserts "> <line>" right after "**ACTION for next agent:**" and its blank
 #       line (newest first).
-#   A line that already starts with ">" is not prefixed again.
+#   Both --header and --action may be passed in one call (inserted atomically
+#   under one lock). A line that already starts with ">" is not prefixed again.
 #
 # Guarantees: every other line is kept byte-for-byte; the write is atomic (tmp
 # file in the same directory + mv); concurrent appenders serialise on a mkdir
@@ -27,6 +28,10 @@
 # Exit 0 written · 1 lock timeout / anchor missing · 2 usage.
 # bash 3.2-safe; safe under `set -euo pipefail`.
 set -u
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 HA_HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 HANDOFF_LOCK_STALE="${HANDOFF_LOCK_STALE:-60}"
@@ -58,7 +63,7 @@ _ha_lock_path() {
     id="file-$(printf '%s' "$dir/$(basename "$1")" | cksum | awk '{print $1}')"
   fi
   id="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
-  printf '%s/locks/handoff-%s.lock' "${MYAI_HOME:-$HOME/.myai}" "$id"
+  printf '%s/locks/handoff-%s.lock' "$(myai_state_home)" "$id"
 }
 
 # _ha_sig <lockdir> → the lock's identity + age source: "<owner>|<epoch>", the
@@ -113,36 +118,56 @@ _ha_unlock() {
   fi
 }
 
-# ha_insert <file> <header|action> <line> — the locked, atomic insert.
-ha_insert() {
-  local file="$1" mode="$2" line="$3" lock tmp rc
+# ha_insert_lines <file> <header_line_or_empty> <action_line_or_empty> — the
+# locked, atomic insert. Supports header-only, action-only, or both in one pass;
+# if either requested anchor is missing, the file is left untouched.
+ha_insert_lines() {
+  local file="$1" hline="$2" aline="$3" lock tmp rc
   [ -f "$file" ] || { echo "handoff_append: $file not found" >&2; return 1; }
-  case "$line" in '>'*) ;; *) line="> $line" ;; esac
+  if [ -n "$hline" ]; then
+    case "$hline" in '>'*) ;; *) hline="> $hline" ;; esac
+  fi
+  if [ -n "$aline" ]; then
+    case "$aline" in '>'*) ;; *) aline="> $aline" ;; esac
+  fi
   lock="$(_ha_lock_path "$file")"
   _ha_lock "$lock" || { echo "handoff_append: could not lock $file within ${HANDOFF_LOCK_WAIT}s" >&2; return 1; }
   tmp="$(dirname "$file")/.$(basename "$file").tmp.$$"
-  HA_LINE="$line" /usr/bin/python3 - "$file" "$mode" "$tmp" <<'PY'
+  HA_HEADER_LINE="$hline" HA_ACTION_LINE="$aline" /usr/bin/python3 - "$file" "$tmp" <<'PY'
 import os, sys
-src, mode, tmp = sys.argv[1:4]
-line = os.environ["HA_LINE"]
+src, tmp = sys.argv[1:3]
+hline = os.environ.get("HA_HEADER_LINE", "")
+aline = os.environ.get("HA_ACTION_LINE", "")
 with open(src, encoding="utf-8", newline="") as f:
     lines = f.read().split("\n")
-at = None
-if mode == "header":
-    for i, l in enumerate(lines):
+
+def find_header(ls):
+    for i, l in enumerate(ls):
         if l.startswith("> "):
-            at = i
-            break
-else:
-    for i, l in enumerate(lines):
+            return i
+    return None
+
+def find_action(ls):
+    for i, l in enumerate(ls):
         if l.strip() == "**ACTION for next agent:**":
             at = i + 1
-            if at < len(lines) and lines[at].strip() == "":
+            if at < len(ls) and ls[at].strip() == "":
                 at += 1
-            break
-if at is None:
+            return at
+    return None
+
+# Validate every requested anchor before mutating so a missing anchor never
+# leaves a partial write behind.
+if hline and find_header(lines) is None:
     sys.exit(3)
-lines.insert(at, line)
+if aline and find_action(lines) is None:
+    sys.exit(4)
+
+if hline:
+    lines.insert(find_header(lines), hline)
+if aline:
+    lines.insert(find_action(lines), aline)
+
 with open(tmp, "w", encoding="utf-8", newline="") as f:
     f.write("\n".join(lines))
 PY
@@ -152,21 +177,37 @@ PY
   else
     rm -f "$tmp"
     if [ "$rc" = 3 ]; then
-      if [ "$mode" = header ]; then echo "handoff_append: no '> ' header line in $file" >&2
-      else echo "handoff_append: no '**ACTION for next agent:**' line in $file" >&2; fi
+      echo "handoff_append: no '> ' header line in $file" >&2
+    elif [ "$rc" = 4 ]; then
+      echo "handoff_append: no '**ACTION for next agent:**' line in $file" >&2
     fi
   fi
   _ha_unlock "$lock"
   [ "$rc" = 0 ]
 }
 
+# ha_insert <file> <header|action> <line> — backwards-compatible single-line helper.
+ha_insert() {
+  local file="$1" mode="$2" line="$3"
+  if [ "$mode" = header ]; then
+    ha_insert_lines "$file" "$line" ""
+  else
+    ha_insert_lines "$file" "" "$line"
+  fi
+}
+
 ha_main() {
-  local mode="" line="" file=""
+  local hline="" aline="" has_h=0 has_a=0 file="" grc=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --header|--action)
-        [ $# -ge 2 ] || { echo "handoff_append: $1 needs a value" >&2; return 2; }
-        mode="${1#--}"; line="$2"; shift 2 ;;
+      --header)
+        [ $# -ge 2 ] || { echo "handoff_append: --header needs a value" >&2; return 2; }
+        [ "$has_h" = 0 ] || { echo "handoff_append: --header given more than once" >&2; return 2; }
+        hline="$2"; has_h=1; shift 2 ;;
+      --action)
+        [ $# -ge 2 ] || { echo "handoff_append: --action needs a value" >&2; return 2; }
+        [ "$has_a" = 0 ] || { echo "handoff_append: --action given more than once" >&2; return 2; }
+        aline="$2"; has_a=1; shift 2 ;;
       --file)
         [ $# -ge 2 ] || { echo "handoff_append: --file needs a value" >&2; return 2; }
         file="$2"; shift 2 ;;
@@ -174,14 +215,66 @@ ha_main() {
       *) echo "handoff_append: unknown argument $1" >&2; return 2 ;;
     esac
   done
-  [ -n "$mode" ] && [ -n "$line" ] || { echo "usage: handoff_append.sh --header \"<line>\" | --action \"<line>\" [--file F]" >&2; return 2; }
+  if [ -z "$hline" ] && [ -z "$aline" ]; then
+    echo "usage: handoff_append.sh [--header \"<line>\"] [--action \"<line>\"] [--file F]" >&2
+    return 2
+  fi
   if [ -z "$file" ]; then
     file="$(cd "$HA_HERE/.." && pwd)/state/AI_AGENT_HANDOFF.md"
     # Managed repos keep the handoff under AI/state.
     [ -f "$file" ] || file="$(cd "$HA_HERE/../.." && pwd)/AI/state/AI_AGENT_HANDOFF.md"
   fi
-  ha_insert "$file" "$mode" "$line" || return 1
-  echo "handoff_append: $mode line added to $file"
+  if [ -n "$hline" ]; then
+    ha_guarded_write "$file" header "$hline"; grc=$?
+    [ "$grc" = 1 ] && return 1
+    if [ "$grc" = 0 ]; then
+      if [ -n "$aline" ]; then
+        ha_guarded_write "$file" action "$aline" || return 1
+      fi
+      return 0
+    fi
+  elif [ -n "$aline" ]; then
+    ha_guarded_write "$file" action "$aline"; grc=$?
+    [ "$grc" = 0 ] && return 0
+    [ "$grc" = 1 ] && return 1
+  fi
+  ha_insert_lines "$file" "$hline" "$aline" || return 1
+  if [ -n "$hline" ] && [ -n "$aline" ]; then
+    echo "handoff_append: header and action lines added to $file"
+  elif [ -n "$hline" ]; then
+    echo "handoff_append: header line added to $file"
+  else
+    echo "handoff_append: action line added to $file"
+  fi
+}
+
+# AI_RULES §22 (operator HARD RULE 2026-11-11): in a PUBLIC or guarded-org
+# repo the handoff goes to the BRAIN, never the repo file. Returns 0 written to
+# the brain (or to a git-ignored fallback file), 1 refused, 2 not a guarded repo
+# (caller writes the file as usual).
+ha_guarded_write() {
+  local file="$1" mode="$2" line="$3" fdir cls repo out
+  [ -f "$HA_HERE/lib/ai_notes.sh" ] || return 2
+  fdir="$(dirname "$file")"
+  # shellcheck source=scripts/lib/ai_notes.sh
+  . "$HA_HERE/lib/ai_notes.sh"
+  cls="$(ai_notes_repo_class "$fdir")"
+  ai_notes_class_is_guarded "$cls" || return 2
+  # shellcheck source=scripts/lib/brain.sh
+  . "$HA_HERE/lib/brain.sh" 2>/dev/null
+  repo="$(brain_repo_name "$fdir" 2>/dev/null)"
+  if declare -F brain_atom_write >/dev/null 2>&1 \
+     && out="$(printf '%s\n' "$line" | brain_atom_write handoff "$repo" "handoff-$mode" 2>/dev/null)"; then
+    echo "handoff_append: $repo is a $cls repo (AI_RULES §22) — $mode line written to the brain ($out); repo file skipped"
+    return 0
+  fi
+  if git -C "$fdir" check-ignore -q -- "$file" 2>/dev/null; then
+    ha_insert "$file" "$mode" "$line" || return 1
+    echo "handoff_append: brain unavailable — wrote the git-ignored fallback $file (AI_RULES §22 step 3). Replay it into the brain when it answers."
+    return 0
+  fi
+  echo "handoff_append: REFUSED — $repo is a $cls repo and the brain is unavailable; $file is not git-ignored, so writing it could publish AI notes (AI_RULES §22). Add the ignore lines (scripts/ai_notes_chore.sh) or retry when the brain answers." >&2
+  return 1
 }
 
 [ -n "${HANDOFF_APPEND_LIB_ONLY:-}" ] && return 0

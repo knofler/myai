@@ -110,9 +110,16 @@ export function Sheet({
         tabIndex={-1}
         onKeyDown={onKeyDown}
         className={cn(
-          'fixed z-[91] flex flex-col overflow-y-auto overscroll-contain border-[rgb(var(--border-strong))] bg-[rgb(var(--bg-raised))] shadow-xl outline-none transition-transform duration-200 ease-out',
+          // A closed sheet goes invisible so it never paints anywhere (a
+          // full-page capture, or a tall viewport, showed it parked just below
+          // the fold). Visibility is transitioned ONLY on close, so the panel
+          // stays visible while it slides out; on open it is visible at once —
+          // a still-hidden panel can't take the focus the dialog moves into it.
+          'fixed z-[91] flex flex-col overflow-y-auto overscroll-contain border-[rgb(var(--border-strong))] bg-[rgb(var(--bg-raised))] shadow-xl outline-none duration-200 ease-out',
           PANEL_POS[side],
-          open ? 'translate-x-0 translate-y-0' : cn(PANEL_HIDDEN[side], 'pointer-events-none'),
+          open
+            ? 'visible translate-x-0 translate-y-0 transition-transform'
+            : cn(PANEL_HIDDEN[side], 'pointer-events-none invisible transition-[transform,visibility]'),
           className,
         )}
       >

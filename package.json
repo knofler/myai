@@ -1,6 +1,6 @@
 {
   "name": "ai-management",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "mcpName": "io.github.knofler/myai",
   "description": "myai — a self-owned, git-versioned AI memory + multi-agent framework. Plug any agent (Claude, Cursor, Gemini, Codex, opencode) into your own portable brain so it boots already knowing your projects, decisions, and context. Local-first (Docker), MCP-native, with an autonomous runner, RAG search, a live dashboard, and one-command full-stack app blueprints.",
   "bin": {
@@ -48,7 +48,9 @@
     "config/agent_paths.conf",
     "config/generation-stages.json",
     "config/docker_mcp_profiles.txt",
+    "config/license_allowlist.txt",
     "config/project-config-template.json",
+    "config/session-limits.json",
     "docker-compose.yml",
     "package.json",
     "server.json",
@@ -83,7 +85,14 @@
     "!.claude/agents/standing-blog-scout.md",
     "!scripts/blog_scout_step.sh",
     "!scripts/register_blog_scout_recurring.sh",
-    "!scripts/bootstrap_mac.sh"
+    "!scripts/bootstrap_mac.sh",
+    "!scripts/indexnow_ping.sh",
+    "!scripts/signdoc_enable_auth0.sh",
+    "!scripts/boot_terminals.sh",
+    "!scripts/boot_overnight.sh",
+    "!scripts/master_home_sync.sh",
+    "!scripts/peer_master_check.sh",
+    "!scripts/converge_context_caps.sh"
   ],
   "scripts": {
     "smoke": "npm pack --dry-run",

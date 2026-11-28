@@ -1,4 +1,9 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+# Fail-soft: a hook copied into a repo without scripts/lib still runs (default ~/.myai).
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 # Hook: app-stack RAM Ceiling Guard (2 GB default, per-host via config/stack_limits.txt)
 # Event: SessionStart (runs on every `agent mode` kickoff)
@@ -9,18 +14,7 @@ set +e
 #
 # Exempt a heavy-model repo by creating `.ram-exempt` at repo root.
 
-# Per-host ceiling (config/stack_limits.txt, keyed by `hostname -s`; default
-# 2048 MB). The resolver lives in scripts/lib/stack_limits.sh — the SAME map
-# that sizes the gateway's mem cap — so a host that gives the gateway more
-# headroom lifts this ceiling in lockstep. Falls back to 2048 when the lib or
-# map is absent. STACK_LIMITS_FILE / STACK_LIMITS_HOST: tests only.
 LIMIT_MB=2048
-_LIB="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/../../scripts/lib/stack_limits.sh"
-if [ -f "$_LIB" ]; then
-  # shellcheck source=scripts/lib/stack_limits.sh
-  . "$_LIB"
-  LIMIT_MB="$(resolve_stack_ceiling_mb "${STACK_LIMITS_FILE:-}" "${STACK_LIMITS_HOST:-}")"
-fi
 
 # Docker daemon must be up — borrow the check from 03-docker-health
 if ! docker info &>/dev/null; then
@@ -39,6 +33,53 @@ fi
 if [ -f "$ROOT/.ram-exempt" ]; then
   echo "RAM Guard: exempt (.ram-exempt present)"
   exit 0
+fi
+
+# Per-host ceiling (config/stack_limits.txt, keyed by `hostname -s`; default
+# 2048 MB). The resolver lives in scripts/lib/stack_limits.sh — the SAME map
+# that sizes the gateway's mem cap — so a host that gives the gateway more
+# headroom lifts this ceiling in lockstep.
+#
+# A managed repo carries the framework under AI/ (and a kernel repo runs this
+# hook from the installed package), so the lib and the map are looked up, first
+# hit wins: the repo's own scripts/lib + config (the master repo) → AI/scripts/lib
+# + AI/config → the per-user map ${MYAI_HOME:-~/.myai}/stack_limits.txt (map only)
+# → this hook's own install → `myai root` (the npm package). Files are never
+# copied into a repo to make this work; the fleet gets the lib via the release,
+# and the per-user map carries this Mac's row without putting hostnames in the
+# package (seeded from the master repo's map by scripts/setup_org_dirs.sh).
+# Nothing found → 2048, with a one-time notice per repo instead of silence.
+# STACK_LIMITS_FILE / STACK_LIMITS_HOST / MYAI_ROOT: tests and overrides.
+_HOOK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_PKG_ROOT="${MYAI_ROOT:-}"
+if [ -z "$_PKG_ROOT" ] && command -v myai >/dev/null 2>&1; then
+  _PKG_ROOT="$(myai root 2>/dev/null)"
+fi
+_USER_MAP="$(myai_state_home)/stack_limits.txt"
+_LIB="" _MAP="${STACK_LIMITS_FILE:-}"
+for _base in "$ROOT" "$ROOT/AI" "@user" "$_HOOK_ROOT" "$_PKG_ROOT"; do
+  [ -n "$_base" ] || continue
+  if [ "$_base" = "@user" ]; then
+    [ -z "$_MAP" ] && [ -f "$_USER_MAP" ] && _MAP="$_USER_MAP"
+    continue
+  fi
+  [ -z "$_LIB" ] && [ -f "$_base/scripts/lib/stack_limits.sh" ] && _LIB="$_base/scripts/lib/stack_limits.sh"
+  [ -z "$_MAP" ] && [ -f "$_base/config/stack_limits.txt" ] && _MAP="$_base/config/stack_limits.txt"
+done
+if [ -n "$_LIB" ]; then
+  # shellcheck source=/dev/null  # path resolved at runtime (repo, AI/, package)
+  . "$_LIB"
+  LIMIT_MB="$(resolve_stack_ceiling_mb "${_MAP:-/dev/null}" "${STACK_LIMITS_HOST:-}")"
+fi
+if [ -z "$_LIB" ] || [ -z "$_MAP" ]; then
+  _MISSING="scripts/lib/stack_limits.sh"
+  [ -n "$_LIB" ] && _MISSING="config/stack_limits.txt"
+  _STAMP_DIR="$(myai_state_home)/state/ram-guard"
+  _STAMP="$_STAMP_DIR/no-stack-limits.$(printf '%s' "$ROOT" | cksum | awk '{print $1}')"
+  if [ ! -f "$_STAMP" ]; then
+    echo "RAM Guard: ${_MISSING} not found (repo, AI/, ~/.myai, or the myai package) — using the ${LIMIT_MB} MB default ceiling. Shown once per repo."
+    mkdir -p "$_STAMP_DIR" 2>/dev/null && : > "$_STAMP" 2>/dev/null
+  fi
 fi
 
 # Find this project's containers from compose.

@@ -14,13 +14,17 @@
 # lowercase). $SELFHOSTED_EXEMPT_ORG wins when set (set it empty to exempt
 # nothing); else config/hosted_runner_orgs.txt, one org per line (local, not
 # shipped — see the .example); else the user-level
-# ${MYAI_HOME:-$HOME/.myai}/hosted_runner_orgs.txt, which is what an
+# $(myai_state_home)/hosted_runner_orgs.txt, which is what an
 # npm-installed package reads (its install root has no config/ file, and one
 # placed there would be wiped by the next upgrade); else none, so every repo
 # uses self-hosted.
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 if [ -z "${SELFHOSTED_EXEMPT_ORG+x}" ]; then
     _sh_orgs_file="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)/config/hosted_runner_orgs.txt"
-    [ -f "$_sh_orgs_file" ] || _sh_orgs_file="${MYAI_HOME:-$HOME/.myai}/hosted_runner_orgs.txt"
+    [ -f "$_sh_orgs_file" ] || _sh_orgs_file="$(myai_state_home)/hosted_runner_orgs.txt"
     SELFHOSTED_EXEMPT_ORG=""
     [ -f "$_sh_orgs_file" ] && SELFHOSTED_EXEMPT_ORG="$(grep -vE '^[[:space:]]*(#|$)' "$_sh_orgs_file" | tr '[:upper:]\n' '[:lower:] ' | sed 's/[[:space:]]*$//')"
     unset _sh_orgs_file

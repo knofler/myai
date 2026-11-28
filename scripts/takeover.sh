@@ -88,7 +88,7 @@ main() {
   # 1. check
   lanes_resolve "$target" "$repo" "$pid" || { rc=$?; return "$rc"; }
   if lanes_is_self; then echo "takeover: '$target' is this very session (pid $LANE_PID) — refusing" >&2; return 2; fi
-  if [ "$LANE_NAME" = agy ]; then
+  if [ "${LANE_PROFILE:-$LANE_NAME}" = agy ]; then
     echo "takeover: agy sessions already run in tmux with remote control — use check agy / nudge agy, or: tmux attach -t ${LANE_TMUX:-myai-agy-$LANE_REPO}" >&2
     return 2
   fi

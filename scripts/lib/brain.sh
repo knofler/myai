@@ -39,11 +39,12 @@
 # MYAI_HOME is the per-user STATE dir. A framework checkout there (the old
 # portable-compose meaning of the name, still set in some shells/.env files)
 # put state files at the AI repo root on both Macs (2026-10-18) — ignore it.
-brain_home() {
-  local h="${MYAI_HOME:-}"
-  if [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; then h=""; fi
-  printf '%s\n' "${h:-$HOME/.myai}"
-}
+# The guard itself lives in myai_home.sh (one copy for every resolver).
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
+brain_home() { myai_state_home; }
 
 brain_dir() {
   if [ -n "${MYAI_BRAIN_DIR:-}" ]; then printf '%s\n' "$MYAI_BRAIN_DIR"; return 0; fi
@@ -187,18 +188,32 @@ brain_topic_classify() {
 
 brain_remote_url() { git -C "${1:-$(brain_dir)}" remote get-url origin 2>/dev/null; }
 
+# git_net: SSH-blocked → HTTPS retry. A partial copy without the lib keeps
+# plain git.
+_BRAIN_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+if ! command -v git_net >/dev/null 2>&1; then
+  if [ -f "$_BRAIN_LIB_DIR/git_net.sh" ]; then
+    # shellcheck source=scripts/lib/git_net.sh
+    . "$_BRAIN_LIB_DIR/git_net.sh"
+  else
+    git_net() { local d="$1"; shift; ${GIT_NET_RUNNER:-} git -C "$d" "$@"; }
+  fi
+fi
+
 # _brain_net_git <dir> <args…> — a network git op against the brain, bounded so
 # an unreachable host can never hang a session boot. Prefers timeout/gtimeout;
 # otherwise falls back to git-level connect/low-speed limits.
+# Goes through git_net (scripts/lib/git_net.sh): when SSH to github.com is
+# blocked (office firewall, 2026-11-02) the call is retried over HTTPS.
 _brain_net_git() {
   local d="$1" t="${BRAIN_NET_TIMEOUT:-2}"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$t" git -C "$d" "$@"
+    GIT_NET_RUNNER="timeout $t" git_net "$d" "$@"
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "$t" git -C "$d" "$@"
+    GIT_NET_RUNNER="gtimeout $t" git_net "$d" "$@"
   else
     GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ConnectTimeout=$t -o BatchMode=yes" \
-      git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime="$t" "$@"
+      git_net "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime="$t" "$@"
   fi
 }
 

@@ -14,7 +14,6 @@ import Link from 'next/link';
 import { connectDB, Agent, Skill, RepoCard, Task } from '@/lib/db';
 import { LandingSignup } from '@/components/landing-signup';
 import { IndependentWelcome } from '@/components/independent-welcome';
-import { IosInstallHint } from '@/components/ios-install-hint';
 import { mergeWelcomeProof, WELCOME_PROOF_FALLBACK, type WelcomeProof } from '@/lib/welcome-proof';
 
 export const dynamic = 'force-dynamic';
@@ -212,8 +211,6 @@ export default async function Welcome() {
 
   return (
     <div className="min-h-screen bg-[rgb(var(--bg-page))] text-[rgb(var(--text-primary))]">
-      {/* iOS Safari visitors get a dismissible Add-to-Home-Screen hint (no-op elsewhere). */}
-      <IosInstallHint />
 
       {/* ── Top bar ───────────────────────────────────────────── */}
       <header className="max-w-6xl mx-auto px-5 md:px-8 h-16 flex items-center justify-between">

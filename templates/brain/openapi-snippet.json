@@ -1,0 +1,33 @@
+{
+  "_comment": "Merge into the app's OpenAPI spec (app/api/openapi.json/route.ts). components.schemas.Brain is the optional `brain` body field of any AI-assisted endpoint; paths./brain documents the GET { brain: serverHasBrain() } pattern. The key is write-only: never returned, never logged.",
+  "components": {
+    "schemas": {
+      "Brain": {
+        "type": "object",
+        "description": "Optional bring-your-own AI. Used for this single request only; never stored or logged server-side. Invalid values are ignored (the built-in fallback runs).",
+        "required": ["provider", "key", "model"],
+        "properties": {
+          "provider": { "type": "string", "enum": ["anthropic", "openai"] },
+          "key": { "type": "string", "maxLength": 400, "writeOnly": true },
+          "model": { "type": "string", "maxLength": 120, "example": "claude-haiku-5-5" },
+          "baseUrl": { "type": "string", "format": "uri", "description": "provider=openai only. https, public host; no localhost, IP literals or userinfo.", "example": "https://api.openai.com/v1" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/brain": {
+      "get": {
+        "tags": ["brain"],
+        "summary": "Does the server have its own AI brain?",
+        "operationId": "getBrain",
+        "responses": {
+          "200": {
+            "description": "serverHasKey",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["brain"], "properties": { "brain": { "type": "boolean" } } } } }
+          }
+        }
+      }
+    }
+  }
+}

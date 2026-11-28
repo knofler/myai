@@ -35,14 +35,24 @@ TRANSCRIPT=$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/nul
 [ -z "$TOOL_NAME" ] && exit 0
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-if [ -f "$ROOT/config/session-limits.json" ]; then
+if [ -d "$ROOT/state" ]; then
   AIDIR="$ROOT"
-elif [ -f "$ROOT/AI/config/session-limits.json" ]; then
+elif [ -d "$ROOT/AI/state" ]; then
   AIDIR="$ROOT/AI"
 else
-  exit 0
+  AIDIR="$ROOT"
 fi
-CONFIG="$AIDIR/config/session-limits.json"
+_HOOK_PKG="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$_HOOK_PKG/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+CONFIG=""
+if [ -f "$ROOT/config/session-limits.json" ]; then
+  CONFIG="$ROOT/config/session-limits.json"
+elif command -v fw_config >/dev/null 2>&1; then
+  CONFIG="$(fw_config session-limits.json 2>/dev/null || true)"
+fi
+[ -n "$CONFIG" ] && [ -f "$CONFIG" ] || exit 0
 
 # Per-machine-scoped paths (task-d4c32377, 2026-08-31): both files below are
 # rewritten on every PreToolUse call and are 100% machine-local by nature
@@ -51,8 +61,14 @@ CONFIG="$AIDIR/config/session-limits.json"
 # both a conflicted-copy source AND a latent correctness bug (one machine
 # reading another's dedup/rolling state). See scripts/lib/local_state.sh.
 local_state_path() { printf '%s' "$1"; }  # fallback if lib below is missing
-LOCAL_STATE_LIB="$AIDIR/scripts/lib/local_state.sh"
-[ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
+LOCAL_STATE_LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LOCAL_STATE_LIB="$(fw_lib local_state.sh 2>/dev/null || true)"
+elif [ -f "$_HOOK_PKG/scripts/lib/local_state.sh" ]; then
+  LOCAL_STATE_LIB="$_HOOK_PKG/scripts/lib/local_state.sh"
+fi
+# shellcheck source=/dev/null
+[ -n "$LOCAL_STATE_LIB" ] && [ -f "$LOCAL_STATE_LIB" ] && . "$LOCAL_STATE_LIB"
 
 # Gate: token budget feature on?
 [ "$(jq -r '.token_budget.enabled // false' "$CONFIG" 2>/dev/null)" = "true" ] || exit 0
@@ -173,7 +189,7 @@ if [ "$ROLL_ENABLED" = "true" ]; then
   age=$(( NOW - roll_computed ))
   if [ -z "$roll_out" ] || [ "$age" -ge "$ROLL_TTL" ] 2>/dev/null; then
     # Recompute: sum output_tokens across all transcripts touched in the window.
-    roll_out=$(find "$HOME/.claude/projects" -name '*.jsonl' -mmin -"$ROLL_MINUTES" 2>/dev/null \
+    roll_out=$(find "$HOME/.claude/projects" -name '*.jsonl' -mmin -"$ROLL_MINUTES" \
       -exec grep -h '"type":"assistant"' {} + 2>/dev/null \
       | jq -s "$DEDUP_SUM_JQ" 2>/dev/null)
     [ -z "$roll_out" ] && roll_out=0

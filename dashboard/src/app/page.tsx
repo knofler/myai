@@ -1,22 +1,21 @@
-// Today — the operator's home (dashboard redesign phase 4, operator GO
-// 2026-10-21). It answers "what needs me today" before anything else:
-//   1. Needs you · today — what the swarm is waiting on (client: swarm_live,
-//      the same rules and cards as /swarm's Control Room);
-//   2. older runner reviews — collapsed by age, so 17-day-old reviews don't
-//      bury today's decisions (they used to be the page's only "decision");
-//   3. what's running now;
-//   4. your Macs — each Mac's last 08:00 boot verdict, worst first, with its age
-//      (a silent Mac shows last week's report, and says so).
-// Side column: the swarm in one card, and the queue (waiting / running /
-// stuck / blocked) — replacing the four count tiles.
+// Today — the operator's home, now opening on Workstreams (operator picks
+// 2026-10-28: Today becomes Workstreams, stage columns on desktop):
+//   1. a plain summary line, then the pinned "Waiting on you" strip — every
+//      question any piece of work is waiting on;
+//   2. one card per piece of work (components/workstreams/board.tsx): stage
+//      columns from lg, a stage-filtered list below; a card opens its drawer;
+//   3. System — what Today showed before, one row below the board so the
+//      four columns keep their width: swarm needs + summary, runner reviews
+//      and the queue, and each Mac's 08:00 boot verdict.
+// Data: workstream_list from the gateway, or Atlas on the hosted app.
 
 import Link from 'next/link';
 import { Suspense } from 'react';
 import { connectDB, Task, RepoCard } from '@/lib/db';
-import { callGateway, fetchRoutingConfig, type RoutingConfig } from '@/lib/gateway';
+import { callGateway } from '@/lib/gateway';
 import { getActiveTenant, tenantFilter } from '@/lib/tenant';
 import { timeAgo } from '@/lib/format';
-import { PriorityBadge, ModelBadge } from '@/components/ui/badge';
+import { PriorityBadge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import AutoRefresh from '@/components/auto-refresh';
 import { OnboardingChecklist } from '@/components/onboarding-checklist';
@@ -25,11 +24,13 @@ import { EmailVerifyBanner } from '@/components/email-verify-banner';
 import { ReconsentBanner } from '@/components/reconsent-banner';
 import { AskBar } from '@/components/home/ask-bar';
 import { buildOnboardingSteps } from '@/lib/onboarding-checklist';
-import { StageRail } from '@/components/stage-rail';
 import { TONE, type Tone } from '@/components/ui/tone';
 import { SectionHead } from '@/components/ui/section-head';
 import { TodaySwarmNeeds, TodaySwarmSummary } from '@/components/home/today-swarm';
+import { ArchiveOldReviews } from '@/components/home/archive-old-reviews';
 import { bootAgeDays, readBootReports, type BootReport } from '@/lib/boot-reports';
+import { summaryLine, type StreamList } from '@/lib/workstreams';
+import { WorkstreamsBoard } from '@/components/workstreams/board';
 
 export const dynamic = 'force-dynamic';
 
@@ -49,13 +50,6 @@ interface TaskDoc {
 
 interface RepoCardDoc {
   repoName: string;
-}
-
-function effectiveModel(task: TaskDoc, routing: RoutingConfig | null): string {
-  if (routing?.fableWindow?.active) return routing.fableWindow.model;
-  if (task.recommendedModel) return task.recommendedModel;
-  const tier = task.assignedAgent ? routing?.agentMap?.[task.assignedAgent] : undefined;
-  return (tier ? routing?.tiers?.[tier]?.model : routing?.tiers?.standard?.model) ?? 'claude-sonnet-4-6';
 }
 
 /** "Good evening" by the operator's clock (Sydney), the same tz the rest of the
@@ -182,16 +176,8 @@ function QueueRow({ href, label, count, warn = false }: { href: string; label: s
   );
 }
 
-// ── Currently running ──────────────────────────────────────────────────────
-// StageRail lives in @/components/stage-rail (shared with the task detail page).
-// SectionHead lives in @/components/ui/section-head (extracted verbatim, so
-// every page's section heading is this one).
-
-function Quiet({ children }: { children: React.ReactNode }) {
-  return <p className="rounded-2xl bg-[rgb(var(--bg-surface))]/60 px-4 py-5 text-center text-meta text-[rgb(var(--text-muted))]">{children}</p>;
-}
-
-export default async function MissionControl() {
+export default async function MissionControl({ searchParams }: { searchParams?: Promise<{ stream?: string }> }) {
+  const openStream = (await searchParams)?.stream;
   let dbOk = false;
   let working: TaskDoc[] = [];
   let review: TaskDoc[] = [];
@@ -240,16 +226,19 @@ export default async function MissionControl() {
     // Mongo down — render the shell with empty states.
   }
 
-  const [routing, health, macs] = await Promise.all([
-    fetchRoutingConfig(),
+  const [health, macs, streamList] = await Promise.all([
     callGateway<{ mongodb?: { connected?: boolean } }>('health_status'),
     readBootReports(),
+    // Gateway, or Atlas on the hosted app (lib/gateway-atlas.ts) — same shape.
+    callGateway<StreamList>('workstream_list', {}),
   ]);
+  const streams = Array.isArray(streamList?.streams) ? streamList.streams : [];
+  const streamsUnavailable = !streamList;
   const healthy = Boolean(health) && dbOk;
 
   // Fresh install: db reachable but no repo cards and no tasks anywhere.
-  const firstRun = dbOk && fleet.length === 0 && taskTotal === 0;
-  const running = working[0];
+  // Any workstream means work is being tracked — Today opens on it, not the first-run quickstart.
+  const firstRun = dbOk && fleet.length === 0 && taskTotal === 0 && streams.length === 0;
   const decision = review[0];
 
   return (
@@ -270,7 +259,9 @@ export default async function MissionControl() {
             {healthy ? 'System healthy' : 'Check system'}
           </Link>
         </div>
-        <p className="text-body text-[rgb(var(--text-secondary))]">{handledLine(handled, workingTotal)}</p>
+        <p className="text-body text-[rgb(var(--text-secondary))]">
+          {streams.length > 0 ? summaryLine(streams) : handledLine(handled, workingTotal)}
+        </p>
       </header>
 
       <Suspense fallback={null}>
@@ -283,110 +274,89 @@ export default async function MissionControl() {
       {firstRun ? (
         <FirstRunQuickstart />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]">
-        <div className="min-w-0 space-y-6">
-          {/* ── What needs you today (the swarm) ─────────────────── */}
-          <TodaySwarmNeeds />
+        <>
+          {/* ── Workstreams: what you're working on, in plain words ── */}
+          {streamsUnavailable && (
+            <p className="text-meta text-[rgb(var(--warn))]">Workstreams couldn’t be loaded just now — the rest of Today still works.</p>
+          )}
+          <WorkstreamsBoard streams={streams} initialOpen={openStream && /^[A-Za-z0-9_.-]{1,100}$/.test(openStream) ? openStream : undefined} />
 
-          {/* ── Older runner reviews, collapsed by age ───────────── */}
-          {reviewTotal > 0 && (
-            <details className="group rounded-2xl border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-4">
-              <summary className="flex min-h-tap cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 text-meta text-[rgb(var(--text-secondary))]">
-                <span className="font-medium text-[rgb(var(--text-primary))]">Runner reviews</span>
-                <span>
-                  {reviewTotal} waiting
-                  {reviewOld > 0 ? ` · ${reviewOld} older than 7 days` : ''}
-                  {oldestReview?.updatedAt ? ` · oldest ${timeAgo(oldestReview.updatedAt)}` : ''}
-                </span>
-                <span aria-hidden="true" className="ml-auto text-[rgb(var(--text-muted))] group-open:rotate-90">›</span>
-              </summary>
-              {decision && (
-                <div className="mt-4 flex items-start gap-3 border-t border-[rgb(var(--border-subtle))] pt-4">
-                  <PriorityBadge priority={decision.priority} />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-body font-medium text-[rgb(var(--text-primary))]">{decision.title}</p>
-                    <p className="mt-0.5 truncate text-meta text-[rgb(var(--text-secondary))]">
-                      {decision.assignedAgent ?? '—'} · {decision.repo} · ready {timeAgo(decision.updatedAt)}
-                    </p>
+          {/* ── System: what Today used to show, one row below ─────── */}
+          <section aria-labelledby="system-h" className="space-y-3">
+            <h2 id="system-h" className="text-body font-semibold text-[rgb(var(--text-primary))]">System</h2>
+            <div className="grid gap-6 lg:grid-cols-3">
+              <div className="min-w-0 space-y-6">
+                <TodaySwarmNeeds />
+                <TodaySwarmSummary />
+              </div>
+              <div className="min-w-0 space-y-6">
+                {/* Older runner reviews, collapsed by age */}
+                {reviewTotal > 0 && (
+                  <details className="group rounded-2xl border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-4">
+                    <summary className="flex min-h-tap cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 text-meta text-[rgb(var(--text-secondary))]">
+                      <span className="font-medium text-[rgb(var(--text-primary))]">Runner reviews</span>
+                      <span>
+                        {reviewTotal} waiting
+                        {reviewOld > 0 ? ` · ${reviewOld} older than 7 days` : ''}
+                        {oldestReview?.updatedAt ? ` · oldest ${timeAgo(oldestReview.updatedAt)}` : ''}
+                      </span>
+                      <span aria-hidden="true" className="ml-auto text-[rgb(var(--text-muted))] group-open:rotate-90">›</span>
+                    </summary>
+                    {decision && (
+                      <div className="mt-4 flex items-start gap-3 border-t border-[rgb(var(--border-subtle))] pt-4">
+                        <PriorityBadge priority={decision.priority} />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-body font-medium text-[rgb(var(--text-primary))]">{decision.title}</p>
+                          <p className="mt-0.5 truncate text-meta text-[rgb(var(--text-secondary))]">
+                            {decision.assignedAgent ?? '—'} · {decision.repo} · ready {timeAgo(decision.updatedAt)}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <Link
+                        href="/work?tab=review"
+                        className="flex min-h-tap flex-1 items-center justify-center rounded-xl bg-[rgb(var(--bg-canvas))] px-3 text-meta font-medium text-[rgb(var(--text-secondary))] transition-colors hover:text-[rgb(var(--text-primary))]"
+                      >
+                        Review by repo
+                      </Link>
+                      {decision && (
+                        <Link
+                          href={`/work/${encodeURIComponent(decision.taskId)}`}
+                          className="flex min-h-tap flex-1 items-center justify-center rounded-xl bg-[rgb(var(--accent))] px-3 text-meta font-semibold text-[rgb(var(--accent-fg))] transition-opacity hover:opacity-90"
+                        >
+                          Review the top one →
+                        </Link>
+                      )}
+                      {reviewOld > 0 && <ArchiveOldReviews count={reviewOld} />}
+                    </div>
+                  </details>
+                )}
+                <section aria-labelledby="queue-h" className="space-y-3">
+                  <SectionHead title="Queue" href="/work" linkLabel="Open Work ›" />
+                  <div className="rounded-2xl border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-2">
+                    <QueueRow href="/work?tab=queue" label="Waiting to run" count={pendingTotal} />
+                    <QueueRow href="/work?tab=orchestration" label="Running now" count={workingTotal} />
+                    <QueueRow href="/work?tab=deadletter" label="Stuck (out of retries)" count={stuckTotal} warn />
+                    <QueueRow href="/work?tab=orchestration" label="Blocked" count={blockedTotal} warn />
                   </div>
-                </div>
-              )}
-              <div className="mt-4 flex flex-wrap gap-2">
-                <Link
-                  href="/work?tab=review"
-                  className="flex min-h-tap flex-1 items-center justify-center rounded-xl bg-[rgb(var(--bg-canvas))] px-3 text-meta font-medium text-[rgb(var(--text-secondary))] transition-colors hover:text-[rgb(var(--text-primary))]"
-                >
-                  Review by repo
-                </Link>
-                {decision && (
-                  <Link
-                    href={`/work/${encodeURIComponent(decision.taskId)}`}
-                    className="flex min-h-tap flex-1 items-center justify-center rounded-xl bg-[rgb(var(--accent))] px-3 text-meta font-semibold text-[rgb(var(--accent-fg))] transition-opacity hover:opacity-90"
-                  >
-                    Review the top one →
-                  </Link>
+                </section>
+              </div>
+              <div className="min-w-0 space-y-3">
+                {macs.length > 0 && (
+                  <>
+                    <SectionHead title="Your Macs" />
+                    <ul className="grid gap-3">
+                      {macs.map((r) => (
+                        <MacCard key={r.host} r={r} />
+                      ))}
+                    </ul>
+                  </>
                 )}
               </div>
-            </details>
-          )}
-
-          {/* ── Currently running ────────────────────────────────── */}
-          <section className="space-y-3">
-            <SectionHead title="Currently running" count={workingTotal} href="/work?tab=orchestration" />
-            {running ? (
-              <Link
-                href={`/work/${encodeURIComponent(running.taskId)}`}
-                className="tap-press block rounded-2xl border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-4 transition-colors hover:border-[rgb(var(--border-strong))]"
-              >
-                <div className="flex items-start gap-3">
-                  <span aria-hidden="true" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[rgb(var(--accent))]/15 text-[rgb(var(--accent))]">
-                    <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-body font-medium text-[rgb(var(--text-primary))]">{running.title}</p>
-                    <p className="mt-0.5 truncate text-meta text-[rgb(var(--text-secondary))]">
-                      {running.assignedAgent ?? 'auto-select'} · {running.repo} · started {timeAgo(running.startedAt)}
-                    </p>
-                  </div>
-                  <ModelBadge model={effectiveModel(running, routing)} />
-                </div>
-                <div className="mt-4">
-                  <StageRail status={running.status} />
-                </div>
-              </Link>
-            ) : (
-              <Quiet>Nothing running. Your AI picks up the queue on its next free window.</Quiet>
-            )}
-          </section>
-
-          {/* ── Your Macs ────────────────────────────────────────── */}
-          {macs.length > 0 && (
-            <section aria-labelledby="macs-h" className="space-y-3">
-              <h2 id="macs-h" className="text-body font-semibold text-[rgb(var(--text-primary))]">
-                Your Macs
-              </h2>
-              <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                {macs.map((r) => (
-                  <MacCard key={r.host} r={r} />
-                ))}
-              </ul>
-            </section>
-          )}
-        </div>
-
-        <aside className="min-w-0 space-y-6">
-          <TodaySwarmSummary />
-          <section aria-labelledby="queue-h" className="space-y-3">
-            <SectionHead title="Queue" href="/work" linkLabel="Open Work ›" />
-            <div className="rounded-2xl border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-surface))] p-2">
-              <QueueRow href="/work?tab=queue" label="Waiting to run" count={pendingTotal} />
-              <QueueRow href="/work?tab=orchestration" label="Running now" count={workingTotal} />
-              <QueueRow href="/work?tab=deadletter" label="Stuck (out of retries)" count={stuckTotal} warn />
-              <QueueRow href="/work?tab=orchestration" label="Blocked" count={blockedTotal} warn />
             </div>
           </section>
-        </aside>
-        </div>
+        </>
       )}
 
       {/* First-run guidance — self-hides once the four steps are done. */}

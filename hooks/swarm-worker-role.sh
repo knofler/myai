@@ -13,7 +13,9 @@
 #
 # Silent (and never blocks) when: no active marker (no swarm — e.g. a worktree
 # session with no swarm running), a runner fire, SWARM_WORKER_ROLE=0, or THIS
-# session is the master (scripts/lib/swarm_master_config.sh smc_worker_reminder).
+# session is a session-master (scripts/lib/swarm_master_config.sh smc_worker_reminder).
+# The DECIDER lane (Option B) gets the MASTER (decider) text instead of the
+# worker rule (operator 2026-11-21).
 # Always exit 0.
 set +e
 
@@ -35,10 +37,16 @@ SDIR="${SWARM_DIR:-$HOME/.myai/swarm}"
 [ -f "$SDIR/active.$HOST" ] || exit 0
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$HERE/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 LIB=""
-for cand in "$HERE/scripts/lib" "$(git rev-parse --show-toplevel 2>/dev/null)/scripts/lib" "$(git rev-parse --show-toplevel 2>/dev/null)/AI/scripts/lib"; do
-  [ -f "$cand/swarm_master_config.sh" ] && { LIB="$cand"; break; }
-done
+if command -v fw_pkg_root >/dev/null 2>&1; then
+  _FW_ROOT="$(fw_pkg_root 2>/dev/null || true)"
+  [ -n "$_FW_ROOT" ] && [ -f "$_FW_ROOT/scripts/lib/swarm_master_config.sh" ] && LIB="$_FW_ROOT/scripts/lib"
+elif [ -f "$HERE/scripts/lib/swarm_master_config.sh" ]; then
+  LIB="$HERE/scripts/lib"
+fi
 [ -n "$LIB" ] || exit 0
 # shellcheck source=/dev/null
 . "$LIB/session_registry.sh" 2>/dev/null

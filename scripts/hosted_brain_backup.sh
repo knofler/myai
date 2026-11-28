@@ -35,10 +35,14 @@
 # Dependency-free besides tar/git/find (jq used opportunistically for the
 # manifest, same fallback discipline as myai_backup.sh).
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
 
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 HOSTED_ROOT="${HOSTED_ROOT:-$MYAI_HOME/hosted-brains}"
 BACKUP_DIR_DEFAULT="${HOSTED_BRAIN_BACKUP_DIR:-$MYAI_HOME/hosted-brain-backups}"
 RETENTION_DAYS="${HOSTED_BRAIN_BACKUP_RETENTION_DAYS:-14}"

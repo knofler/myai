@@ -18,10 +18,17 @@
 # Reads MYAI_BRAIN_REMOTE from AI/.env / .env. Offline is a reported failure,
 # never a crash — the caller decides how loud to be.
 # =============================================================================
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+# git_net: retry over HTTPS when SSH:22 is blocked (2026-11-02).
+# shellcheck source=scripts/lib/git_net.sh
+if [ -f "$SCRIPT_DIR/lib/git_net.sh" ]; then . "$SCRIPT_DIR/lib/git_net.sh"; else git_net() { local d="$1"; shift; git -C "$d" "$@"; }; fi
+MYAI_HOME="$(myai_state_home)"
 BRAIN_DIR="${MYAI_BRAIN_DIR:-$MYAI_HOME/brain}"
 [ -f "$MYAI_HOME/brain.path" ] && [ -z "${MYAI_BRAIN_DIR:-}" ] && BRAIN_DIR="$(head -1 "$MYAI_HOME/brain.path")"
 ANCHOR_ONLY=false; [ "${1:-}" = "--anchor-only" ] && ANCHOR_ONLY=true
@@ -48,11 +55,11 @@ if ! git -C "$BRAIN_DIR" remote get-url origin >/dev/null 2>&1; then
 fi
 
 # 2. push brain main
-git -C "$BRAIN_DIR" push --quiet origin main 2>/dev/null
+git_net "$BRAIN_DIR" push --quiet origin main 2>/dev/null
 PUSH_RC=$?
 
 # 3. verify local main is on origin/main
-git -C "$BRAIN_DIR" fetch --quiet origin main 2>/dev/null
+git_net "$BRAIN_DIR" fetch --quiet origin main 2>/dev/null
 LOCAL="$(git -C "$BRAIN_DIR" rev-parse HEAD 2>/dev/null)"
 if git -C "$BRAIN_DIR" merge-base --is-ancestor "$LOCAL" origin/main 2>/dev/null; then
   echo "Brain: $SHA"

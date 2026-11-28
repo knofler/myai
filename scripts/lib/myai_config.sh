@@ -21,8 +21,9 @@
 # shared code remote would publish private memory. The offer refuses any URL
 # that matches one of the code repo's remotes.
 #
-# Resolution of the config home matches the brain's (scripts/lib/brain.sh):
-#   $MYAI_HOME/config   (MYAI_HOME defaults to ~/.myai)
+# Resolution of the config home IS the brain's (brain_home → myai_state_home):
+#   $MYAI_HOME/config   (MYAI_HOME defaults to ~/.myai; a framework checkout
+#                        in MYAI_HOME is ignored)
 #
 # Sourceable (set -e/-u safe, bash 3.2 for stock macOS). Node mirror TBD
 # (runtime/src/core/*). Tests: scripts/tests/test_myai_config_brain.sh (hermetic
@@ -37,7 +38,11 @@ fi
 
 # ── config location + JSON read/write ─────────────────────────────────────────
 
-myai_config_home() { printf '%s\n' "${MYAI_HOME:-$HOME/.myai}"; }
+# ONE resolver: brain_home → myai_state_home (scripts/lib/myai_home.sh), which
+# ignores a MYAI_HOME that is a framework checkout. 2026-11-10: ~/.zshenv
+# exported MYAI_HOME=<AI repo>, so config lookups read AI/config (a DIRECTORY)
+# and `myai config get brain.remote` answered "not set".
+myai_config_home() { brain_home; }
 myai_config_path() { printf '%s\n' "$(myai_config_home)/config"; }
 
 # myai_config_get <dotted.key> — print a scalar value (empty if missing / the

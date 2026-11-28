@@ -32,6 +32,10 @@
 # way to push keystrokes into a plain terminal that is not a tmux pane. Such a
 # session still gets its mail the moment it next submits a prompt (the mail-live
 # hook) or on its next session start (the mailbox banner) — just not instantly.
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 # Resolve the registry file path. ~/.myai is the machine-local store already
 # used for tokens/env; the registry is machine-local by nature (tmux panes
@@ -40,12 +44,9 @@ session_registry_file() {
   if [ -n "${SESSION_REGISTRY_FILE:-}" ]; then
     printf '%s\n' "$SESSION_REGISTRY_FILE"
   else
-    # MYAI_HOME is the per-user STATE dir. A framework checkout there (the old
-    # portable-compose meaning of the name, still set in some shells/.env files)
-    # put state files at the AI repo root on both Macs (2026-10-18) — ignore it.
-    local h="${MYAI_HOME:-}"
-    if [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; then h=""; fi
-    printf '%s\n' "${h:-$HOME/.myai}/live-sessions.tsv"
+    # MYAI_HOME is the per-user STATE dir; myai_state_home ignores a framework
+    # checkout there (2026-10-18: state files landed at the AI repo root).
+    printf '%s\n' "$(myai_state_home)/live-sessions.tsv"
   fi
 }
 
@@ -173,7 +174,7 @@ session_direct_addrs() {
 import json, os, sys
 h, p = os.environ["SR_H"], os.environ["SR_P"]
 for a in json.loads(sys.stdin.read() or "[]"):
-    if a in (h + "/" + p, h + "/coordinator"):
+    if a in (h + "/" + p, p, h + "/coordinator"):
         print(a)
 ' 2>/dev/null || true
 }
@@ -206,7 +207,10 @@ session_default_addrs() {
   # not answer host/<lane> either: lane mail is swarm mail.
   if [ "$profile" != "default" ] && [ "${MYAI_RUNNER_FIRE:-0}" != "1" ] \
      && [ "$repo_lc" = "$(session_master_repo)" ]; then
-    role_part="$role_part,\"$host/$profile\""
+    # Bare "<lane>" too (2026-11-05): doorway mailed bare "personal" three times
+    # on 4 Nov and nobody listened, so it sat unacked a whole day. Same scope as
+    # host/<lane> (lane sessions in the swarm repo), like the bare repo address.
+    role_part="$role_part,\"$host/$profile\",\"$profile\""
   fi
   if [ "${MYAI_RUNNER_FIRE:-0}" != "1" ] && session_is_coordinator; then
     role_part="$role_part,\"$host/coordinator\""

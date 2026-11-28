@@ -94,18 +94,22 @@ elif [ -n "$current" ]; then
 else
   row FAIL ai-management "not installed — run: npm i -g ai-management (prefix: $(npm config get prefix 2>/dev/null))"
 fi
-# The machine-local gateway token kernel-only repos use for the MCP handshake.
-# Same value as this repo's .env (Dropbox-synced) — copied, never printed.
-if grep -q '^GATEWAY_LOCAL_TOKEN=' "$HOME/.myai/.env" 2>/dev/null; then row OK myai-token "~/.myai/.env present — skipped"
-elif [ -f .env ] && grep -q '^GATEWAY_LOCAL_TOKEN=' .env; then
-  if act; then
-    if mkdir -p "$HOME/.myai" && ( umask 077
-      echo "# myAI machine-local secrets — mirrors the gateway's GATEWAY_LOCAL_TOKEN (new_mac_setup.sh)"
-      grep '^GATEWAY_LOCAL_TOKEN=' .env ) > "$HOME/.myai/.env"; then
-      chmod 600 "$HOME/.myai/.env"; row OK myai-token "~/.myai/.env written from repo .env"
-    else row FAIL myai-token "could not write ~/.myai/.env"; fi
-  else row SKIP myai-token "would write ~/.myai/.env"; fi
-else row FAIL myai-token "no GATEWAY_LOCAL_TOKEN in $REPO/.env — has Dropbox finished syncing .env?"; fi
+# Per-user paths (scripts/machine_paths.sh — the same code `myai setup
+# --machine` and `myai doctor` use): ~/.myai/.env carries the local gateway's
+# GATEWAY_LOCAL_TOKEN (from the running gateway, else this repo's .env — copied,
+# never printed), and no shell rc exports MYAI_HOME as this framework checkout
+# (renamed to MYAI_FRAMEWORK_DIR after a backup; the diff is printed).
+MP_MODE=apply; act || MP_MODE=check
+while IFS="$(printf '\t')" read -r _s _n _d; do
+  [ -n "$_n" ] || continue
+  case "$_s" in
+    OK|FIXED) row OK "$_n" "$_d" ;;
+    SKIP) if [ "$_n" = myai-token ]; then row FAIL myai-token "$_d — has Dropbox finished syncing $REPO/.env?"
+          else row SKIP "$_n" "$_d"; fi ;;
+    *) if act; then row FAIL "$_n" "$_d"; else row SKIP "$_n" "would fix: $_d"; fi ;;
+  esac
+done < <(MP_FRAMEWORK_DIR="$REPO" bash "$REPO/scripts/machine_paths.sh" "$MP_MODE")
+unset _s _n _d
 # Brain: connect the EXISTING brain, never provision a new one.
 if [ -f "$HOME/.myai/config" ] && [ -d "$HOME/.myai/brain/.git" ]; then
   row OK brain-clone "~/.myai/brain present — skipped"

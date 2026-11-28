@@ -18,6 +18,12 @@ export interface BootProblem {
   detail: string;
 }
 
+export interface BootCheck {
+  status: 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
+  phase: string;
+  detail: string;
+}
+
 export interface BootReport {
   host: string;
   verdict: BootVerdict;
@@ -25,6 +31,8 @@ export interface BootReport {
   summary: string;
   startedAt: string | null;
   problems: BootProblem[];
+  /** Every phase row, in report order — Settings › Connections reads the MCP ones. */
+  checks: BootCheck[];
 }
 
 const VERDICTS: BootVerdict[] = ['GREEN', 'AMBER', 'RED'];
@@ -43,7 +51,11 @@ export function parseBootReport(md: string, fallbackHost: string): BootReport {
     problems.push({ status: m[1] as BootProblem['status'], phase: m[2], detail: m[3].replace(/\s+/g, ' ').slice(0, 160) });
   }
   problems.sort((a, b) => (a.status === b.status ? 0 : a.status === 'FAIL' ? -1 : 1));
-  return { host, verdict, summary: head?.[2]?.trim() ?? 'no verdict line', startedAt, problems };
+  const checks: BootCheck[] = [];
+  for (const m of md.matchAll(/^\|\s*(PASS|WARN|FAIL|SKIP)\s*\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|\s*$/gm)) {
+    checks.push({ status: m[1] as BootCheck['status'], phase: m[2], detail: m[3].replace(/\s+/g, ' ').slice(0, 160) });
+  }
+  return { host, verdict, summary: head?.[2]?.trim() ?? 'no verdict line', startedAt, problems, checks };
 }
 
 const ORDER: Record<BootVerdict, number> = { RED: 0, AMBER: 1, UNKNOWN: 2, GREEN: 3 };

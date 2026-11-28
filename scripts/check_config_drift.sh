@@ -93,7 +93,8 @@ check_settings_json() {
     # merging, so the notify-telegram.sh hook command doesn't false-positive.
     local tmp_master
     tmp_master=$(mktemp)
-    sed 's|"./scripts/notify-telegram.sh|"./AI/scripts/notify-telegram.sh|g' \
+    sed -e 's|"./scripts/notify-telegram.sh|"./AI/scripts/notify-telegram.sh|g' \
+        -e 's|\\"/scripts/notify-telegram.sh|\\"/AI/scripts/notify-telegram.sh|g' \
         "$master_settings" > "$tmp_master"
 
     local out rc=0

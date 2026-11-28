@@ -45,6 +45,12 @@
 #                                    · 3 RED (no master configured while an
 #                                    agent/profile exists; with none detected
 #                                    yet — a fresh install — it is WARN, rc 1)
+#   swarm_master.sh doorway-check    the doorway lane rule (MYAI_DOORWAY_LANE): RED
+#                                    rc 2 when the doorway holds the badge while the
+#                                    decider or heavy lane is live, or a doorway
+#                                    session runs a mail watcher. `<doorway>-check`
+#                                    is accepted too. `who` also prints the doorway
+#                                    spend (DOORWAY_BUDGET_SH; SWARM_WHO_DOORWAY=off)
 #   swarm_master.sh take [--force]   start/join the swarm as coordinator: acquire +
 #                                    write the active marker. A VALID lease held by
 #                                    another session is refused unless --force
@@ -85,6 +91,11 @@
 #                                    with handoff_append.sh (coordinator wraps last).
 #   swarm_master.sh agy-loop <pid>   tick as agy every 150s while <pid> is still
 #                                    agy (pid reuse safe); releases on exit.
+#   swarm_master.sh hold-loop <pid>  the decider's token-free badge keeper (hook 38
+#                                    starts it): every 150s while <pid> is a live
+#                                    session, hold swarm-coordinator (take it from
+#                                    anyone but another live decider) and heartbeat.
+#                                    Zero model calls; releases on exit.
 #
 # Who ticks: every Claude session's mail watcher (scripts/mail_watch.sh, one
 # tick per poll, SWARM_TICK=1 default) and agy's pid-bound loop (started by
@@ -113,6 +124,19 @@ SM_HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 . "$SM_HERE/lib/claims.sh"
 # shellcheck source=/dev/null
 . "$SM_HERE/lib/swarm_master_config.sh"
+# shellcheck source=/dev/null
+if [ -f "$SM_HERE/lib/operator_names.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$SM_HERE/lib/operator_names.sh"
+else
+  # Fallback when the lib is absent (older managed repo, partial fixture):
+  # env only, same defaults as scripts/lib/operator_names.sh.
+  opn_doorway() { printf '%s\n' "${MYAI_DOORWAY_LANE:-doorway}"; }
+  opn_decider_fallback() { printf '%s\n' "${SWARM_DECIDER_LANE:-$(opn_doorway)}"; }
+  opn_budget_sh() { [ -z "${DOORWAY_BUDGET_SH:-}" ] || printf '%s\n' "$DOORWAY_BUDGET_SH"; }
+fi
+# shellcheck source=/dev/null
+. "$SM_HERE/lib/swarm_host_roles.sh"
 
 SWARM_DIR="${SWARM_DIR:-$HOME/.myai/swarm}"
 SWARM_JOURNAL_EVERY="${SWARM_JOURNAL_EVERY:-10}"
@@ -152,6 +176,15 @@ _sm_alive() { kill -0 "$1" 2>/dev/null; }
 _sm_comm()  { ps -o comm= -p "$1" 2>/dev/null || true; }
 _sm_sleep() { sleep "$1"; }
 _sm_today() { date +%Y-%m-%d; }
+# sm_session_alive <pid> → 0 while <pid> is a live claude/agy SESSION (a reused
+# pid now running something else does not count).
+sm_session_alive() {
+  local c
+  [ -n "${1:-}" ] && _sm_alive "$1" || return 1
+  c="$(_sm_comm "$1")"
+  case "${c##*/}" in claude|agy) return 0 ;; esac
+  return 1
+}
 # _sm_journal_scan — the change journal (scripts/config_journal.sh scan); its
 # stdout (only unannounced changes) passes through. Stubbed in tests.
 _sm_journal_scan() { bash "$SM_HERE/config_journal.sh" scan 2>/dev/null || true; }
@@ -193,7 +226,23 @@ sm_marker_write() { # <epoch>
 }
 
 # ── eligibility ─────────────────────────────────────────────────────────────
-sm_order()      { smc_order; }
+# Daemon lanes (the myai-mail router, config/swarm_roles.txt comms=) are never
+# in the order: the router holds only mail-router:<host>, never swarm-coordinator.
+# The decider (config/swarm_roles.txt; personal since 2026-11-23) is the master
+# and first in the order, then the heavy lane (tech), then the rest (the doorway).
+sm_order() {
+  local l out="" src
+  src="$(smc_order)"
+  # Failover order: the master, then the decider, then the heavy lane, then
+  # the rest. A pinned SWARM_ORDER is used as given.
+  [ -n "${SWARM_ORDER:-}" ] || src="$(smc_master_lane) $(shr_decider_lane) $(shr_heavy_lane) $src"
+  for l in $src; do
+    case " $out " in *" $l "*) continue ;; esac
+    shr_lane_blocked "$l" && continue
+    out="${out:+$out }$l"
+  done
+  printf '%s' "$out"
+}
 sm_in_order()   { case " $(sm_order) " in *" $1 "*) return 0 ;; esac; return 1; }
 sm_opted_out()  { [ -f "$SWARM_DIR/unavailable.$1" ]; }
 # Operator rule (2026-10-04): only sessions in the swarm repo ($SWARM_REPO,
@@ -273,7 +322,24 @@ sm_announce_text() {
   printf 'new coordinator: %s (%s), epoch %s — %s is swarm master; send reports, blockers and merge-go to %s/%s (alias %s/coordinator)' \
     "$(sm_lane)" "$(sm_host)" "$1" "$(sm_lane)" "$(sm_host)" "$(sm_lane)" "$(sm_host)"
 }
-sm_announce() { sm_mail_lanes "$(sm_announce_text "$1")"; }
+# sm_announce <epoch> — mail every lane, but only when the news is new: a
+# different lane is master, or the epoch went UP. A restart that lands the
+# same lane back on the lease (same address, same or a reset epoch) stays quiet
+# — the identical "epoch 1" live-note went fleet-wide on 10-27, 10-28 and
+# 10-29. Last announcement per host: $SWARM_DIR/announced.<host>.last.
+sm_announce() {
+  local rec last_lane="" last_epoch=""
+  rec="$SWARM_DIR/announced.$(sm_host).last"
+  if [ -f "$rec" ]; then read -r last_lane last_epoch < "$rec" 2>/dev/null || true; fi
+  case "$last_epoch" in ''|*[!0-9]*) last_epoch=0 ;; esac
+  case "$1" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$last_lane" = "$(sm_lane)" ] && [ "$1" -le "$last_epoch" ]; then return 0; fi ;;
+  esac
+  sm_mail_lanes "$(sm_announce_text "$1")"
+  mkdir -p "$SWARM_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$(sm_lane)" "$1" > "$rec" 2>/dev/null || true
+}
 
 # sm_read_lease → sets L_PRESENT (yes|no) L_HOLDER L_EPOCH L_STALE L_AGE.
 # rc 1 when the gateway can't answer.
@@ -348,9 +414,9 @@ sm_who() {
   if sm_read_lease; then
     if [ "$L_PRESENT" = yes ]; then
       if [ "$L_STALE" = true ]; then l="STALE (expired)"; else l="valid"; fi
-      echo "  coordinator: $(kl_holder_lane "$L_HOLDER") ($L_HOLDER) · epoch $L_EPOCH · heartbeat ${L_AGE:-?}s ago · $l$([ "$L_KEY" != "$(sm_key)" ] && printf ' · legacy key %s (migrates on its next tick)' "$L_KEY")"
+      echo "  $(shr_master_display "$L_HOLDER" "$L_HOLDER · epoch $L_EPOCH · heartbeat ${L_AGE:-?}s ago · $l$([ "$L_KEY" != "$(sm_key)" ] && printf ' · legacy key %s (migrates on its next tick)' "$L_KEY")")"
     else
-      echo "  coordinator: none"
+      echo "  $(shr_master_display "")"
     fi
   else
     echo "  coordinator: UNKNOWN — gateway unreachable"; rc=1
@@ -361,7 +427,13 @@ sm_who() {
     bl="$(USAGE_TIMEOUT=3 bash "$SM_HERE/usage_reading.sh" status 2>/dev/null)"
     if [ -n "$bl" ]; then echo "  budget (all Macs):"; printf '%s\n' "$bl" | sed 's/^/    /'; fi
   fi
-  echo "  master: $(sm_check 2>&1 | head -1)"
+  echo "  check: $(sm_check 2>&1 | head -1)"
+  if [ "${SWARM_WHO_DOORWAY:-on}" != off ]; then
+    local ms
+    ms="$(sm_doorway_spend)"
+    [ -z "$ms" ] || echo "  $ms"
+    echo "  $(sm_doorway_lane): $(sm_doorway_check 2>&1 | head -1)"
+  fi
   order="$(sm_order)"
   echo "  eligible: live sessions in repo $(sm_repo) only, in order: ${order:-(none — no master configured and no live session)}"
   printf '  %-8s %-5s %-24s %-11s %-10s %s\n' lane live repo responsive opted-out eligible
@@ -382,15 +454,98 @@ sm_who() {
   return "$rc"
 }
 
+# sm_router_stats → " · mail up · routed N · escalated M · queued Q · last mail T"
+# from the telemetry:mail:<host> lease meta (mail/mail_router.sh STATS
+# CONTRACT v2); empty when absent or the gateway can't answer.
+sm_router_stats() {
+  local res
+  res="$(kl_call lease_list "$(kl_args "prefix=telemetry:mail:$(sm_host)" "limit=5")" 2>/dev/null)" || return 0
+  printf '%s' "$res" | KEY="telemetry:mail:$(sm_host)" /usr/bin/python3 -c '
+import json, os, sys
+try:
+    d = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(0)
+for l in d.get("leases") or []:
+    if l.get("key") != os.environ["KEY"]:
+        continue
+    m = l.get("meta") or {}
+    up = "up" if (m.get("up") and not l.get("stale")) else "DOWN"
+    dead = m.get("deadLanes") or []
+    print(" · mail %s · routed %s · escalated %s · queued for decider %s · last mail %s%s" % (
+        up, m.get("routed", 0), m.get("escalated", 0), m.get("queuedForDecider", 0),
+        m.get("lastMailAt") or "never", (" · dead lanes " + ",".join(dead)) if dead else ""), end="")
+    break
+' 2>/dev/null || true
+}
+
 # _sm_has_watcher <session-pid> → 0 when a scripts/mail_watch.sh runs under
 # that session (scripts/lib/session_lanes.sh). Stubbed in tests.
 _sm_has_watcher() { lanes_has_watcher "$1"; }
 
-# sm_check — one line for boot phase 9c, `myai doctor` and `who`: does this
-# device's CONFIGURED master hold the coordinator lease AND have a live mail
-# watcher? rc 0 OK · 1 WARN · 2 RED (lease not held) · 3 RED (no master).
+# ── doorway lane (2026-11-23) ─────────────────────────────────────────────────
+# The doorway (MYAI_DOORWAY_LANE, scripts/lib/operator_names.sh) is an optional
+# API-billed backup lane: it never holds the badge while the decider or heavy
+# lane is live, and it never runs a mail watcher (every wake re-reads its whole
+# context). SM_DOORWAY_LANE / DOORWAY_BUDGET_SH are seams.
+sm_doorway_lane() { if [ -n "${SM_DOORWAY_LANE:-}" ]; then printf '%s' "$SM_DOORWAY_LANE"; else opn_doorway | tr -d '\n'; fi; }
+
+# sm_doorway_spend → one line from `<DOORWAY_BUDGET_SH> classes` (lane total +
+# every class spent/cap); empty when no script is configured, off, or it fails.
+sm_doorway_spend() {
+  local mb
+  mb="$(opn_budget_sh)"
+  [ "${SWARM_WHO_DOORWAY:-on}" != off ] || return 0
+  [ -n "$mb" ] && [ -f "$mb" ] || return 0
+  bash "$mb" classes 2>/dev/null | head -1 || true
+}
+
+# sm_doorway_check — one line. rc 0 OK · 2 RED: the doorway holds
+# swarm-coordinator while a decider or heavy session is live here, or a doorway
+# session runs a mail watcher. rc 1 WARN when the gateway cannot say who holds
+# the badge.
+sm_doorway_check() {
+  local m dec heavy hl="" pid bad="" rc=0
+  m="$(sm_doorway_lane)"; dec="$(shr_decider_lane)"; heavy="$(shr_heavy_lane)"
+  if sm_read_lease; then
+    if [ "$L_PRESENT" = yes ] && [ "$L_STALE" != true ]; then hl="$(kl_holder_lane "$L_HOLDER")"; fi
+    if [ "$hl" = "$m" ]; then
+      if sm_live_any "$dec" || sm_live_any "$heavy"; then
+        bad="$m ($L_HOLDER) holds $(sm_key) while a $dec or $heavy session is live on $(sm_host) — run 'swarm master take --force' in the $dec session"
+      fi
+    fi
+  else
+    rc=1
+  fi
+  for pid in $(lanes_match "$m" 2>/dev/null | cut -f1); do
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    if _sm_has_watcher "$pid"; then
+      bad="${bad:+$bad; }$m session pid $pid runs a mail watcher (each wake re-reads its context on the API bill) — stop it; the doorway checks mail on demand"
+    fi
+  done
+  if [ -n "$bad" ]; then echo "RED — $bad"; return 2; fi
+  if [ "$rc" = 1 ]; then echo "WARN — $m lane: gateway unreachable, badge holder unknown; no $m watcher"; return 1; fi
+  echo "OK — $m lane: no badge$([ "$hl" = "$m" ] && printf ' conflict (holds it as failover, no %s/%s live)' "$dec" "$heavy"), no watcher"
+  return 0
+}
+
+# sm_hold_loop_alive <session-pid> → 0 when a `hold-loop` runs for that pid.
+sm_hold_loop_alive() {
+  local o
+  o="$(cat "$SWARM_DIR/hold-loop.$1.lock/pid" 2>/dev/null || true)"
+  [ -n "$o" ] && _sm_alive "$o"
+}
+
+# sm_check — one line for boot phase 9c, `myai doctor`, `who` and
+# health_check.sh. THE RULE (operator 2026-11-21, decider = personal since
+# 2026-11-23, mail-af082e12):
+#   * the router (mail lane / kind=daemon holder) NEVER holds swarm-coordinator
+#     → RED rc 2;
+#   * while a decider session (personal) is live on this host, the decider holds it
+#     → anyone else (or nobody) RED rc 2;
+# rc 0 OK · 1 WARN · 2 RED (rule broken / lease not held) · 3 RED (no master).
 sm_check() {
-  local lane desc hl hhost hpid
+  local lane dec desc hl hhost hpid
   if ! smc_exists; then
     # A fresh install with no agent yet has nothing to choose from (v1 G2: a
     # stranger's first `myai doctor` FAILed here) — warn, don't fail.
@@ -401,19 +556,45 @@ sm_check() {
     echo "RED — no swarm master configured on $(sm_host) — fix: myai swarm master set"
     return 3
   fi
-  lane="$(smc_master_lane)"
+  lane="$(smc_master_lane)"; dec="$(shr_decider_lane)"
   desc="$(smc_master_agent) (lane $lane)"
   if ! sm_read_lease; then
     echo "WARN — master $desc: gateway unreachable, lease unknown"
     return 1
   fi
-  if [ "$L_PRESENT" != yes ] || [ "$L_STALE" = true ]; then
+  hl=""
+  if [ "$L_PRESENT" = yes ] && [ "$L_STALE" != true ]; then hl="$(kl_holder_lane "$L_HOLDER")"; fi
+  # Rule 1: the router carries the mail on mail-router:<host> — never the badge.
+  if [ -n "$hl" ] && { shr_is_daemon_holder "$L_HOLDER" || shr_is_daemon_lane "$hl"; }; then
+    echo "RED — the router $L_HOLDER holds $(sm_key), which breaks the rule (the router holds only mail-router:$(sm_host); $dec is master) — restart myai-mail on the current image (docker compose up -d --build mail), then 'swarm master take --force' in the $dec session"
+    return 2
+  fi
+  # Rule 2: the decider live on this host → the decider holds it.
+  if [ "$hl" != "$dec" ] && sm_live_any "$dec"; then
+    echo "RED — badge holder is ${hl:-nobody}${hl:+ ($L_HOLDER)}, not $dec, while a $dec session is live on $(sm_host) — the $dec session's hold-loop takes it within one cycle; or run 'swarm master take --force' in it"
+    return 2
+  fi
+  if [ -z "$hl" ]; then
     echo "RED — master $desc does not hold $(sm_key)$([ "$L_PRESENT" = yes ] && printf ' (lease %s is STALE)' "$L_HOLDER") — start its session (it takes the lease itself) or run 'swarm master take --force' in it"
     return 2
   fi
-  hl="$(kl_holder_lane "$L_HOLDER")"; hhost="${L_HOLDER%%/*}"; hpid="${L_HOLDER##*/}"
+  hhost="${L_HOLDER%%/*}"; hpid="${L_HOLDER##*/}"
+  if [ "$hl" = "$dec" ]; then
+    # The decider's badge is kept by the token-free hold-loop bound to its
+    # pid. A mail watcher is optional (personal MAY run one, batched).
+    if [ "$hhost" = "$(sm_host)" ] && ! sm_hold_loop_alive "$hpid"; then
+      echo "WARN — $(shr_master_display "$L_HOLDER" "$L_HOLDER, epoch $L_EPOCH") — but no hold-loop runs for pid $hpid, so the badge lapses when $dec idles; restart the $dec session (hook 38 starts it) or run 'swarm master hold-loop $hpid &'"
+      return 1
+    fi
+    echo "OK — $(shr_master_display "$L_HOLDER" "$L_HOLDER, epoch $L_EPOCH, heartbeat ${L_AGE:-?}s ago")$(sm_router_stats)"
+    return 0
+  fi
   if [ "$hl" != "$lane" ]; then
-    echo "WARN — the lease is held by $hl ($L_HOLDER), not the configured master $desc — 'swarm master take --force' from the master session hands it back"
+    if [ "$lane" = "$dec" ]; then
+      echo "WARN — $(shr_master_display "$L_HOLDER" "$L_HOLDER, epoch $L_EPOCH") — $dec takes it back when its session starts"
+    else
+      echo "WARN — the lease is held by $hl ($L_HOLDER), not the configured master $desc — 'swarm master take --force' from the master session hands it back"
+    fi
     return 1
   fi
   if [ "$hhost" != "$(sm_host)" ]; then
@@ -432,6 +613,10 @@ sm_take() {
   local force=0 rc
   if [ "${1:-}" = --force ]; then force=1; fi
   sm_need_session || return 1
+  if shr_lane_blocked "$(sm_lane)"; then
+    echo "swarm master: REFUSED — lane '$(sm_lane)' is the mail router (comms); it never holds $(sm_key)" >&2
+    return 2
+  fi
   if ! sm_in_order "$(sm_lane)"; then
     echo "swarm master: lane '$(sm_lane)' is not in the coordination order ($(sm_order))" >&2
     return 2
@@ -530,12 +715,69 @@ sm_tick_due() {
 # (idempotent for the same holder; a dead session's lease goes stale after the
 # TTL and the next session of that lane takes it over). swarm_live reports a
 # lane "idle" only while this — or the coordinator lease — is fresh.
+# _sm_presence_extra → k=v lines (empty values dropped) for the presence meta
+# the dashboard's Lanes panel shows (operator 2026-11-20 — "—" without them):
+#   profile         the session's config dir
+#   model           $MYAI_SESSION_MODEL, else $ANTHROPIC_MODEL, else the last
+#                   assistant turn's model in its transcript
+#   tab             $MYAI_SESSION_LABEL, else the session's tty
+#   idleSec         seconds since the transcript's last write — the tick rides
+#   lastActivityAt  the idle watcher, so the tick time itself is NOT activity
+# Stubbed in tests.
+_sm_presence_extra() {
+  local pid row prof model tab idle t
+  pid="$(sm_pid)"
+  row="$(lanes_candidates '*' 2>/dev/null | awk -F'\t' -v p="$pid" '$1 == p' | head -1)"
+  # LANE_* are read by the session_lanes.sh helpers (lanes_transcript …).
+  # shellcheck disable=SC2034
+  if [ -n "$row" ]; then lanes_load "$row"; else LANE_PID="$pid"; LANE_TTY=""; LANE_CFG="${CLAUDE_CONFIG_DIR:-}"; LANE_CWD="$PWD"; fi
+  prof="${LANE_CFG:-${CLAUDE_CONFIG_DIR:-}}"
+  model="${MYAI_SESSION_MODEL:-${ANTHROPIC_MODEL:-}}"
+  t=""
+  if [ -n "$row" ]; then t="$(lanes_transcript 2>/dev/null || true)"; fi
+  if [ -z "$model" ] && [ -n "$t" ]; then
+    model="$(tail -c 200000 "$t" 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+for raw in reversed(sys.stdin.read().split("\n")):
+    if "\"assistant\"" not in raw:
+        continue
+    try:
+        m = (json.loads(raw).get("message") or {}).get("model")
+    except Exception:
+        continue
+    if m:
+        print(m, end="")
+        break
+' 2>/dev/null || true)"
+  fi
+  tab="${MYAI_SESSION_LABEL:-${LANE_TTY:-}}"
+  idle=""
+  if [ -n "$t" ]; then idle="$(lanes_idle_seconds 2>/dev/null || true)"; fi
+  if [ -n "$prof" ]; then printf 'profile=%s\n' "$prof"; fi
+  if [ -n "$model" ]; then printf 'model=%s\n' "$model"; fi
+  if [ -n "$tab" ]; then printf 'tab=%s\n' "$tab"; fi
+  case "$idle" in
+    ''|*[!0-9]*) ;;
+    *) printf 'idleSec=%s\n' "$idle"
+       printf 'lastActivityAt=%s\n' "$(sm_iso $(( $(_sm_now) - idle )))" ;;
+  esac
+  return 0
+}
+# sm_iso <epoch> → UTC ISO-8601 (BSD date -r, else GNU date -d @).
+sm_iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true; }
+
 sm_presence() {
-  local holder meta branch
+  local holder meta branch kv
   [ "$SWARM_PRESENCE" = 1 ] || return 0
   holder="$(sm_holder)" || return 0
   branch="$(git branch --show-current 2>/dev/null || true)"
-  meta="$(kl_strs "lane=$(sm_lane)" "host=$(sm_host)" "pid=$(sm_pid)" ${branch:+"branch=$branch"})"
+  set --
+  while IFS= read -r kv; do
+    case "$kv" in *=?*) set -- "$@" "$kv" ;; esac
+  done <<SMEXTRA
+$(_sm_presence_extra 2>/dev/null || true)
+SMEXTRA
+  meta="$(kl_strs "lane=$(sm_lane)" "host=$(sm_host)" "pid=$(sm_pid)" ${branch:+"branch=$branch"} "$@")"
   kl_call lease_acquire "$(kl_args "key=lane:$(sm_host):$(sm_lane)" "holder=$holder" \
     "leaseSeconds=$SWARM_PRESENCE_TTL" "meta=$meta")" >/dev/null 2>&1 || true
 }
@@ -887,6 +1129,59 @@ sm_agy_loop_exit() {
   rm -rf "${SM_LOOP_LOCK:-/nonexistent-swarm-lock}" 2>/dev/null || true
 }
 
+# sm_hold_once — one hold-loop cycle: the decider (this loop's identity) holds the
+# coordinator lease. Adopts it when already ours, takes it (force) from anyone
+# but another LIVE decider session, then heartbeats via sm_tick. Zero model calls.
+sm_hold_once() {
+  local holder hpid
+  holder="$(sm_holder 2>/dev/null)" || return 0
+  sm_read_lease || return 0
+  if [ "$L_PRESENT" = yes ] && [ "$L_STALE" = false ]; then
+    if [ "$L_HOLDER" = "$holder" ]; then
+      [ "$(sm_state_get holder)" = "$holder" ] || sm_state_write "$holder" "$L_EPOCH"
+    else
+      hpid="${L_HOLDER##*/}"
+      if [ "$(kl_holder_lane "$L_HOLDER")" = "$(sm_lane)" ] && [ "${L_HOLDER%%/*}" = "$(sm_host)" ] \
+         && ! shr_is_daemon_holder "$L_HOLDER" && sm_session_alive "$hpid"; then
+        return 0   # another live decider session holds it — never flap between two.
+      fi
+      sm_take --force >/dev/null 2>&1 || true
+    fi
+  else
+    sm_take --force >/dev/null 2>&1 || true
+  fi
+  sm_tick >/dev/null 2>&1 || true
+}
+
+# sm_hold_loop <decider-pid> — the token-free heartbeat that keeps the decider's
+# badge while it idles (hook 38 starts it detached). One loop per pid (mkdir
+# lock); ends when the session ends and releases the lease on the way out.
+sm_hold_loop() {
+  local pid="${1:-}" lock other
+  case "$pid" in ''|*[!0-9]*) echo "swarm master: hold-loop needs the decider session's pid" >&2; return 2 ;; esac
+  mkdir -p "$SWARM_DIR" 2>/dev/null || true
+  lock="$SWARM_DIR/hold-loop.$pid.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    other="$(cat "$lock/pid" 2>/dev/null || true)"
+    if [ -n "$other" ] && _sm_alive "$other"; then
+      echo "swarm master: hold-loop for pid $pid already running (loop pid $other)"
+      return 0
+    fi
+    rm -rf "$lock" 2>/dev/null || true
+    mkdir "$lock" 2>/dev/null || { echo "swarm master: hold-loop lock contended for pid $pid" >&2; return 0; }
+  fi
+  printf '%s\n' "${SM_LOOP_SELF_PID:-$$}" > "$lock/pid"
+  MYAI_SESSION_PROFILE="$(shr_decider_lane)"; LANES_SELF_PID="$pid"
+  export MYAI_SESSION_PROFILE LANES_SELF_PID
+  SM_LOOP_LOCK="$lock"
+  trap 'sm_agy_loop_exit' EXIT
+  while sm_session_alive "$pid"; do
+    sm_hold_once
+    _sm_sleep "${SWARM_HOLD_LOOP_SLEEP:-150}"
+  done
+  return 0
+}
+
 sm_main() {
   local verb="${1:-who}"
   shift || true
@@ -897,10 +1192,14 @@ sm_main() {
     stop) sm_stop "$@" ;;
     tick) sm_tick ;;
     check) sm_check ;;
+    doorway-check) sm_doorway_check ;;
     agy-loop) sm_agy_loop "$@" ;;
+    hold-loop) sm_hold_loop "$@" ;;
     wrap-check) sm_wrap_check "$@" ;;
     -h|--help|help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SM_HERE/swarm_master.sh" ;;
-    *) echo "swarm master: unknown verb '$verb' (who | check | take [--force] | release [--force] | stop [--force] | wrap-check [--wait [N]] [--since ISO] | tick | agy-loop <pid>)" >&2; return 2 ;;
+    *-check) if [ "$verb" = "$(sm_doorway_lane)-check" ]; then sm_doorway_check; else
+        echo "swarm master: unknown verb '$verb'" >&2; return 2; fi ;;
+    *) echo "swarm master: unknown verb '$verb' (who | check | doorway-check | take [--force] | release [--force] | stop [--force] | wrap-check [--wait [N]] [--since ISO] | tick | agy-loop <pid> | hold-loop <decider-pid>)" >&2; return 2 ;;
   esac
 }
 

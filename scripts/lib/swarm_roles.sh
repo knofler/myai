@@ -49,6 +49,25 @@ role_master_agent() {
   printf '%s' "${v:-claude}"
 }
 
+# role_doorway_lane → the Claude lane that fronts this Mac: the 08:00 boot
+# profile and the phone doorway. That is the master's lane while the master is
+# a Claude session. Under Option B (2026-11-20) the master is the myai-mail
+# daemon (agent=mail, no Claude profile), so the doorway is the decider
+# (master.<host> decider=, else the doorway lane) when its profile exists, else `default`.
+role_doorway_lane() {
+  local d
+  if [ "$(role_master_agent)" != mail ]; then role_master_lane; return 0; fi
+  d="$(smc_get decider)"; [ -n "$d" ] || d="$(opn_decider_fallback)"
+  if [ -d "$HOME/.claude-$d" ]; then printf '%s' "$d"; else printf 'default'; fi
+}
+
+# role_doorway_profile → the doorway lane's config dir.
+role_doorway_profile() {
+  local l; l="$(role_doorway_lane)"
+  if [ "$l" = "$(role_master_lane)" ] && [ -n "$(smc_get profile)" ]; then role_master_profile; return 0; fi
+  if [ "$l" = default ]; then printf '%s' "$HOME/.claude"; else printf '%s' "$HOME/.claude-$l"; fi
+}
+
 # role_runner_conf → path of the per-user runner config. Always the USER's
 # ~/.myai (or $MYAI_USER_DIR), never $MYAI_HOME: a host may point MYAI_HOME at
 # the framework checkout, and runner.conf written there lands in a shared,

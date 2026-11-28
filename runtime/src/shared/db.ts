@@ -1,7 +1,13 @@
 import mongoose, { Schema, type Document, type Model } from 'mongoose';
 import { getConfig } from './config.js';
 import { getLogger } from './logger.js';
-import { readOnlyGuardPlugin, activateDbFailover } from './db-failover.js';
+import {
+  readOnlyGuardPlugin,
+  activateDbFailover,
+  setFailoverWritableCollections,
+  setFailoverJournalSink,
+  FAILOVER_JOURNAL_COLLECTION,
+} from './db-failover.js';
 
 // Re-exported so callers keep a single db entry point for failover state.
 export { getDbFailoverState, resetDbFailover, assertDbWritable, DbReadOnlyError } from './db-failover.js';
@@ -289,6 +295,10 @@ export interface ITask extends Document {
   status: TaskStatus;
   assignedAgent?: string;
   recommendedModel?: string;
+  /** Doorway API lane job class (2026-11-23): review |
+   *  audit | writer | digest | overflow. Set → the runner bills the doorway
+   *  API-credit pool under this class (API_CREDIT_JOB_CLASS). */
+  jobClass?: string;
   /** Preference, not a pin (task-972913b7): true when recommendedModel was
    *  stamped automatically by backlog/queue_topup seeding rather than an
    *  operator's own deliberate choice — the runner's policy MAY demote it to
@@ -315,7 +325,7 @@ export interface ITask extends Document {
   // runner at review close-off, once USED_MODEL is settled — distinct from
   // routedModel/recommendedModel, which reflect the *planned* route, not
   // necessarily what actually executed after any fallback.
-  executionLane?: 'claude' | 'agentic-fallback';
+  executionLane?: 'claude' | 'agentic-fallback' | 'api-credit';
   executionProvider?: string;
   // Work-type routing stamp (task-de8b40ff) — the 13-work-type routing table
   // (WORK_TYPE_TIER_MAP, plan/MULTI_PROVIDER_ORCHESTRATION.md §3, wired in
@@ -432,6 +442,7 @@ const taskSchema = new Schema<ITask>({
   status: { type: String, required: true, enum: ['pending', 'working', 'review', 'done', 'blocked', 'paused', 'dead_letter'], default: 'pending', index: true },
   assignedAgent: { type: String },
   recommendedModel: { type: String },
+  jobClass: { type: String },
   recommendedModelPreference: { type: Boolean },
   source: { type: String, required: true, enum: ['manual', 'connect-hub', 'auto-detected', 'scheduler', 'telegram', 'github'], default: 'manual' },
   sourceId: { type: String },
@@ -439,7 +450,8 @@ const taskSchema = new Schema<ITask>({
   notes: { type: String },
   telegramMessageId: { type: Number },
   routedProfile: { type: String },
-  executionLane: { type: String, enum: ['claude', 'agentic-fallback'] },
+  // No enum: legacy rows may carry an older lane value, so validation must not reject them.
+  executionLane: { type: String },
   executionProvider: { type: String },
   workType: { type: String },
   workTypeTier: { type: String },
@@ -847,6 +859,126 @@ const fleetMaintenanceSchema = new Schema<IFleetMaintenance>({
 // One doc per tenant — the fleet-wide switch is a singleton per tenant.
 fleetMaintenanceSchema.index({ tenantId: 1 }, { unique: true });
 
+// ── Workstream (the myAI app's main screen — one card per piece of work) ──
+// One doc per stream, tenant-scoped. Card fields are plain language; the
+// technical record lives in `details`. `history` and `details` are capped in
+// workstreams/logic.ts (HISTORY_CAP / DETAILS_CAP); `rev` is an optimistic
+// concurrency counter (workstreams/store.ts). Read directly by the dashboard
+// (dashboard/src/lib/db.ts) so the hosted app works from Atlas.
+
+export interface IWorkstream extends Document {
+  tenantId: string;
+  streamId: string;
+  title: string;
+  repo?: string;
+  ownerLane?: string;
+  stage: string;
+  progress?: string;
+  statusLine?: string;
+  nextStep?: string;
+  waitingOnOperator: Array<{ question: string; options?: string[]; recommended?: string; askedAt?: string }>;
+  links: Array<{ label: string; url?: string; localPath?: string }>;
+  refs: string[];
+  history: Array<{ at: string; stage: string; text: string; by?: string }>;
+  details: Array<{ at: string; source: string; text: string }>;
+  rev: number;
+  updatedBy?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const workstreamSchema = new Schema<IWorkstream>({
+  tenantId: tenantField,
+  streamId: { type: String, required: true },
+  title: { type: String, required: true },
+  repo: { type: String },
+  ownerLane: { type: String },
+  stage: { type: String, required: true, default: 'idea' },
+  progress: { type: String },
+  statusLine: { type: String },
+  nextStep: { type: String },
+  waitingOnOperator: { type: [{ _id: false, question: String, options: [String], recommended: String, askedAt: String }], default: [] },
+  links: { type: [{ _id: false, label: String, url: String, localPath: String }], default: [] },
+  refs: { type: [String], default: [] },
+  history: { type: [{ _id: false, at: String, stage: String, text: String, by: String }], default: [] },
+  details: { type: [{ _id: false, at: String, source: String, text: String }], default: [] },
+  rev: { type: Number, required: true, default: 0 },
+  updatedBy: { type: String },
+}, { timestamps: true, collection: 'workstreams' });
+
+workstreamSchema.index({ tenantId: 1, streamId: 1 }, { unique: true });
+workstreamSchema.index({ tenantId: 1, stage: 1, updatedAt: -1 });
+workstreamSchema.index({ tenantId: 1, refs: 1 });
+
+// ── PlanDoc (Plans in the myAI app — one doc per plan, mock, jam, brief or routine) ──
+// The document itself (markdown or a self-contained HTML page) plus its phase
+// tracker. scripts/plans_sync.sh imports each repo's plan files (source
+// 'file', keyed by repo + path, idempotent by `hash`); lanes write through
+// plan_doc_upsert. `appFields` lists fields set in the app, which a later file
+// sync never overwrites. Distinct from PlanDay (10-day plan days, plan_set).
+// Read directly by the dashboard (lib/gateway-atlas.ts) for the hosted app.
+
+export interface IPlanDoc extends Document {
+  tenantId: string;
+  planId: string;
+  title: string;
+  product: string;
+  repo?: string;
+  ownerLane?: string;
+  kind: string;
+  format: string;
+  summary?: string;
+  body: string;
+  truncated?: boolean;
+  phases: Array<{ name: string; status: string; note?: string }>;
+  decision?: { state: string; picks?: string; pickedAt?: string; note?: string };
+  links: Array<{ label: string; url?: string; localPath?: string }>;
+  workstreamId?: string;
+  source: string;
+  path?: string;
+  hash?: string;
+  parserVersion?: number;
+  appFields: string[];
+  archived: boolean;
+  history: Array<{ at: string; text: string; by?: string }>;
+  rev: number;
+  updatedBy?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const planDocSchema = new Schema<IPlanDoc>({
+  tenantId: tenantField,
+  planId: { type: String, required: true },
+  title: { type: String, required: true },
+  product: { type: String, required: true, default: 'Other' },
+  repo: { type: String },
+  ownerLane: { type: String },
+  kind: { type: String, required: true, default: 'plan' },
+  format: { type: String, required: true, default: 'md' },
+  summary: { type: String },
+  body: { type: String, default: '' },
+  truncated: { type: Boolean },
+  phases: { type: [{ _id: false, name: String, status: String, note: String }], default: [] },
+  decision: { type: { _id: false, state: String, picks: String, pickedAt: String, note: String } },
+  links: { type: [{ _id: false, label: String, url: String, localPath: String }], default: [] },
+  workstreamId: { type: String },
+  source: { type: String, required: true, default: 'app' },
+  path: { type: String },
+  hash: { type: String },
+  parserVersion: { type: Number },
+  appFields: { type: [String], default: [] },
+  archived: { type: Boolean, default: false },
+  history: { type: [{ _id: false, at: String, text: String, by: String }], default: [] },
+  rev: { type: Number, required: true, default: 0 },
+  updatedBy: { type: String },
+}, { timestamps: true, collection: 'plan_docs' });
+
+planDocSchema.index({ tenantId: 1, planId: 1 }, { unique: true });
+planDocSchema.index({ tenantId: 1, archived: 1, updatedAt: -1 });
+planDocSchema.index({ tenantId: 1, repo: 1, source: 1 });
+planDocSchema.index({ tenantId: 1, workstreamId: 1 });
+
 // ── Schedule (Phase 3 autonomous scheduler) ──────────────
 
 export type ScheduleKind = 'agent' | 'skill' | 'tool';
@@ -925,6 +1057,10 @@ export interface IRecurringTask extends Document {
   priority: TaskPriority;
   assignedAgent?: string;
   recommendedModel?: string;
+  /** Doorway API lane job class (2026-11-23): review |
+   *  audit | writer | digest | overflow. Set → the runner bills the doorway
+   *  API-credit pool under this class (API_CREDIT_JOB_CLASS). */
+  jobClass?: string;
   notes?: string;
   overlapPolicy: RecurringOverlapPolicy;
   enabled: boolean;
@@ -952,6 +1088,7 @@ const recurringTaskSchema = new Schema<IRecurringTask>({
   priority: { type: String, required: true, enum: ['P0', 'P1', 'P2', 'P3'], default: 'P2' },
   assignedAgent: { type: String },
   recommendedModel: { type: String },
+  jobClass: { type: String },
   notes: { type: String },
   overlapPolicy: { type: String, required: true, enum: ['skip', 'stack'], default: 'skip' },
   enabled: { type: Boolean, default: true, index: true },
@@ -3482,6 +3619,8 @@ export let AccountAssetModel: Model<IAccountAsset>;
 export let RunnerBacklogCursorModel: Model<IRunnerBacklogCursor>;
 export let RunnerHeartbeatModel: Model<IRunnerHeartbeat>;
 export let FleetMaintenanceModel: Model<IFleetMaintenance>;
+export let WorkstreamModel: Model<IWorkstream>;
+export let PlanDocModel: Model<IPlanDoc>;
 export let ScheduleModel: Model<ISchedule>;
 export let RecurringTaskModel: Model<IRecurringTask>;
 export let BudgetUsageModel: Model<IBudgetUsage>;
@@ -3538,6 +3677,21 @@ export let FeatureFlagModel: Model<IFeatureFlag>;
 
 let connection: typeof mongoose | null = null;
 let guardPluginRegistered = false;
+/** The URI the live connection was opened on (primary, or the local mirror
+ *  under failover) — what reopenDB() reconnects to. */
+let activeUri: string | null = null;
+let connectionEventsWired = false;
+
+/** Log the driver's own connection transitions once, so a drop (Mac
+ *  sleep/wake, mongo container restart) is visible in the gateway log instead
+ *  of surfacing only as "MongoDB not connected" from every store. */
+function wireConnectionEvents(log: ReturnType<typeof getLogger>): void {
+  if (connectionEventsWired) return;
+  connectionEventsWired = true;
+  mongoose.connection.on('disconnected', () => log.warn('MongoDB connection lost (driver disconnected) — watchdog will reopen it if the driver does not'));
+  mongoose.connection.on('reconnected', () => log.info('MongoDB connection restored by the driver'));
+  mongoose.connection.on('error', (err: Error) => log.error({ err: err.message }, 'MongoDB connection error'));
+}
 
 /**
  * Driver pool size for the single shared connection, and the size any future
@@ -3589,6 +3743,7 @@ export async function connectDB(): Promise<typeof mongoose> {
         dbName: config.database.name,
         ...CONNECT_OPTS,
       });
+      activeUri = config.database.uri;
     } catch (primaryErr) {
       // Read-side local-first failover (MONGO_MIRROR.md follow-up). Explicit
       // opt-in (MYAI_DB_FAILOVER=local), loudly logged, READ-ONLY — never a
@@ -3607,6 +3762,7 @@ export async function connectDB(): Promise<typeof mongoose> {
           dbName: config.database.name,
           ...CONNECT_OPTS,
         });
+        activeUri = failoverUri;
       } catch (failoverErr) {
         log.error(
           { err: failoverErr, mirror: redactMongoUri(failoverUri) },
@@ -3619,6 +3775,20 @@ export async function connectDB(): Promise<typeof mongoose> {
         failoverUriHost: redactMongoUri(failoverUri),
         reason: (primaryErr as Error).message,
       });
+      const writable = config.database.failoverWritable ?? [];
+      if (writable.length) {
+        setFailoverWritableCollections(writable);
+        // Raw driver insert: bypasses the guard plugin, lands in the local DB.
+        const journalColl = mongoose.connection.collection(FAILOVER_JOURNAL_COLLECTION);
+        setFailoverJournalSink((e) => {
+          journalColl.insertOne({ ...e }).catch((err) => log.error({ err }, 'failover journal write failed'));
+        });
+        log.error(
+          { writable },
+          'DB FAILOVER: these collections stay WRITABLE on the local mirror and are journalled ' +
+            `in ${FAILOVER_JOURNAL_COLLECTION} — replay them to Atlas before the next mirror run (RUNBOOK mode 3b).`,
+        );
+      }
       log.error(
         {
           primary: redactMongoUri(config.database.uri),
@@ -3653,6 +3823,8 @@ export async function connectDB(): Promise<typeof mongoose> {
     RunnerBacklogCursorModel = mongoose.model<IRunnerBacklogCursor>('RunnerBacklogCursor', runnerBacklogCursorSchema);
     RunnerHeartbeatModel = mongoose.model<IRunnerHeartbeat>('RunnerHeartbeat', runnerHeartbeatSchema);
     FleetMaintenanceModel = mongoose.model<IFleetMaintenance>('FleetMaintenance', fleetMaintenanceSchema);
+    WorkstreamModel = mongoose.model<IWorkstream>('Workstream', workstreamSchema);
+    PlanDocModel = mongoose.model<IPlanDoc>('PlanDoc', planDocSchema);
     ScheduleModel = mongoose.model<ISchedule>('Schedule', scheduleSchema);
     RecurringTaskModel = mongoose.model<IRecurringTask>('RecurringTask', recurringTaskSchema);
     BudgetUsageModel = mongoose.model<IBudgetUsage>('BudgetUsage', budgetUsageSchema);
@@ -3705,6 +3877,7 @@ export async function connectDB(): Promise<typeof mongoose> {
     AtlasIndexHealthStateModel = mongoose.model<IAtlasIndexHealthState>('AtlasIndexHealthState', atlasIndexHealthStateSchema);
     MigrationRecordModel = mongoose.model<IMigrationRecord>('MigrationRecord', migrationRecordSchema);
 
+    wireConnectionEvents(log);
     log.info({ db: config.database.name }, 'MongoDB connected');
     return connection;
   } catch (err) {
@@ -3753,10 +3926,35 @@ export function clearMongoBootFailure(): void {
   bootFailure = null;
 }
 
+/**
+ * Reopen an ESTABLISHED connection that has dropped and not come back
+ * (2026-11-24: twice on this Mac under local failover, the driver never
+ * recovered after a Mac sleep/wake). Closes the dead pool and opens a fresh
+ * one on the SAME URI (primary or mirror; never a silent failover swap).
+ * Models stay compiled on the default connection, so no re-registration.
+ * Throws when there is no established connection or the open fails.
+ */
+export async function reopenDB(): Promise<void> {
+  if (!connection || !activeUri) throw new Error('reopenDB: no established MongoDB connection to reopen');
+  const config = getConfig();
+  try {
+    await mongoose.connection.close(true);
+  } catch {
+    // A dead pool may refuse a clean close; the open below replaces it anyway.
+  }
+  await mongoose.connection.openUri(activeUri, { dbName: config.database.name, ...CONNECT_OPTS });
+}
+
+/** True once connectDB() has established a connection in this process. */
+export function wasConnectionEstablished(): boolean {
+  return connection !== null;
+}
+
 export async function disconnectDB(): Promise<void> {
   if (connection) {
     await mongoose.disconnect();
     connection = null;
+    activeUri = null;
     getLogger().info('MongoDB disconnected');
   }
 }

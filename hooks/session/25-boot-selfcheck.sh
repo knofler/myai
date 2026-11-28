@@ -53,10 +53,13 @@ fi
 # ── brain: pure git, no gateway dependency — commits local main is behind
 #    origin/main, the exact staleness the 455-BEHIND incident needed surfaced ──
 BRAIN_STATUS="ok"
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 BRAIN_LIB=""
-for _p in "$ROOT/scripts/lib/brain.sh" "$ROOT/AI/scripts/lib/brain.sh"; do
-  [ -f "$_p" ] && BRAIN_LIB="$_p" && break
-done
+if command -v fw_lib >/dev/null 2>&1; then
+  BRAIN_LIB="$(fw_lib brain.sh 2>/dev/null || true)"
+fi
 if [ -z "$BRAIN_LIB" ]; then
   BRAIN_STATUS="unknown (no brain lib)"
 else
@@ -112,13 +115,16 @@ except Exception:
     # whichever the chain would land on; a repo with no AI/ folder is healthy
     # when the global module carries the bridge.
     WRAPPER=""
-    for _w in "$ROOT/scripts/lib/mcp_myai_stdio.sh" "$ROOT/AI/scripts/lib/mcp_myai_stdio.sh" \
-              "${MYAI_HOME:-/nonexistent}/scripts/lib/mcp_myai_stdio.sh" \
-              "$HOME/.local/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh" \
-              /opt/homebrew/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh \
-              /usr/local/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh; do
-      [ -f "$_w" ] && WRAPPER="$_w" && break
-    done
+    if command -v fw_lib >/dev/null 2>&1; then
+      WRAPPER="$(fw_lib mcp_myai_stdio.sh 2>/dev/null || true)"
+    fi
+    if [ -z "$WRAPPER" ]; then
+      for _w in "$HOME/.local/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh" \
+                /opt/homebrew/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh \
+                /usr/local/lib/node_modules/ai-management/scripts/lib/mcp_myai_stdio.sh; do
+        [ -f "$_w" ] && WRAPPER="$_w" && break
+      done
+    fi
     # shellcheck disable=SC2016  # the grep below matches the chain's literal '$p' text
     if [ -z "$WRAPPER" ]; then
       MCP_STATUS="FAIL (no wrapper — repo AI/, MYAI_HOME or global ai-management)"

@@ -10,7 +10,8 @@ Two things per run:
      SET on the gateway, so re-pushing never double-counts.
   2. REAL READINGS: ~/.myai/usage-live/<account>.json (written by
      scripts/org-statusline.sh from the statusLine rate_limits) and agy's
-     ~/.myai/agy-statusline-last.json quota (gemini-5h / gemini-weekly).
+     ~/.myai/agy-statusline-last.json quota (gemini-5h / gemini-weekly as
+     account "agy", plus 3p-5h / 3p-weekly as account "agy-3p").
 
 Usage: usage_push.py [--hours N] [--dry-run]
 Env: USAGE_PROFILES ("<name>:<dir> …"; default every ~/.claude-<name> dir — usage_push.sh
@@ -26,6 +27,8 @@ import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from myai_home import state_home as _myai_state_home  # noqa: E402
 
 CHUNK = 2000
 
@@ -121,11 +124,7 @@ def iso_epoch(sec):
 def state_home():
     """MYAI_HOME is the per-user STATE dir; a framework checkout there (the old
     portable-compose meaning) put usage-live/ at the AI repo root — ignore it."""
-    h = env("MYAI_HOME", "")
-    if h and os.path.isfile(os.path.join(h, "scripts", "lib", "brain.sh")) \
-            and os.path.isdir(os.path.join(h, "runtime")):
-        h = ""
-    return h or os.path.expanduser("~/.myai")
+    return _myai_state_home()
 
 
 def live_readings():
@@ -151,22 +150,33 @@ def live_readings():
 
 
 def agy_reading():
-    f = os.path.join(env("MYAI_HOME", os.path.expanduser("~/.myai")), "agy-statusline-last.json")
+    f = os.path.join(state_home(), "agy-statusline-last.json")
     try:
         d = json.load(open(f))
         at = iso_epoch(os.path.getmtime(f))
     except (OSError, ValueError):
         return []
     q = d.get("quota") or {}
-    rec = {"account": "agy", "host": host(), "source": "agy", "at": at}
-    for key, pct, resets in (("gemini-5h", "fiveHourPct", "fiveHourResetsAt"), ("gemini-weekly", "sevenDayPct", "sevenDayResetsAt")):
-        w = q.get(key) or {}
-        rem = w.get("remaining_fraction")
-        if isinstance(rem, (int, float)):
-            rec[pct] = round(max(0.0, min(1.0, 1 - rem)) * 100, 1)
-            if w.get("reset_time"):
-                rec[resets] = w["reset_time"]
-    return [rec] if ("fiveHourPct" in rec or "sevenDayPct" in rec) else []
+    out = []
+    pools = (
+        ("agy", "gemini-5h", "gemini-weekly"),
+        ("agy-3p", "3p-5h", "3p-weekly"),
+    )
+    for acct, k5, k7 in pools:
+        rec = {"account": acct, "host": host(), "source": "agy", "at": at}
+        for key, pct, resets in ((k5, "fiveHourPct", "fiveHourResetsAt"), (k7, "sevenDayPct", "sevenDayResetsAt")):
+            w = q.get(key) or {}
+            rem = w.get("remaining_fraction")
+            if isinstance(rem, (int, float)):
+                rec[pct] = round(max(0.0, min(1.0, 1 - rem)) * 100, 1)
+                rt = w.get("reset_time")
+                # Unused pools (e.g. 3p at 0%) carry epoch-0 placeholder reset_time;
+                # omit it so account_usage_status doesn't treat the window as expired.
+                if isinstance(rt, str) and rt and not rt.startswith("1970-01-01"):
+                    rec[resets] = rt
+        if "fiveHourPct" in rec or "sevenDayPct" in rec:
+            out.append(rec)
+    return out
 
 
 def call(args):

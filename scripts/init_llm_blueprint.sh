@@ -3,6 +3,11 @@
 #
 #   ./scripts/init_llm_blueprint.sh ~/Dev/my-llm
 #   ./scripts/init_llm_blueprint.sh ~/Dev/my-llm --gh-create <owner>/my-llm [--gh-private]
+#   ./scripts/init_llm_blueprint.sh ~/Dev/my-llm --no-ai    # skip the AI framework
+#
+# Like init_blueprint.sh, it then runs init_ai.sh so the repo gets AI/ and
+# CLAUDE.md. The repo is §22-guarded (AI_RULES §22) unless --gh-private: AI/
+# and the notes files are git-ignored and never land in the first commit.
 #
 # WHAT YOU GET: a complete, deployable pipeline for a small language model with
 # the model itself deliberately UNBUILT. `./dev up` works on a fresh clone —
@@ -25,11 +30,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TEMPLATE="$ROOT/templates/blueprint-llm"
 
-TARGET="" GH_SLUG="" GH_PRIVATE=""
+TARGET="" GH_SLUG="" GH_PRIVATE="" SKIP_AI=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --gh-create)  shift; GH_SLUG="${1:?--gh-create needs owner/repo}" ;;
     --gh-private) GH_PRIVATE="--private" ;;
+    --no-ai)      SKIP_AI=1 ;;
     -h|--help)    grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "init_llm_blueprint: unknown flag: $1" >&2; exit 2 ;;
     *)  TARGET="$1" ;;
@@ -79,8 +85,26 @@ THE RULE FOR WHICHEVER AGENT READS THIS FIRST:
   into Stage 1 (tokenization) from CURRICULUM.md.
 MARKER
 
+NEW_GIT=""
 if [ ! -d "$TARGET/.git" ]; then
   git -C "$TARGET" init -q
+  NEW_GIT=1
+fi
+
+# AI framework (AI/ + CLAUDE.md + hooks + .mcp.json), the same step
+# init_blueprint.sh runs. Without it the repo had no AI/ and no CLAUDE.md
+# (llm, 2026-11-26). --preserve keeps the template's own .gitignore and
+# .dockerignore; init_ai.sh appends the §22 block to .gitignore. A blueprint
+# without --gh-private ends up public, so it is guarded before its first commit.
+if [ -z "$SKIP_AI" ]; then
+  echo "→ adding the AI framework (init_ai.sh)…"
+  AI_FLAGS="--no-commit --preserve"
+  [ -n "$GH_PRIVATE" ] || AI_FLAGS="$AI_FLAGS --notes-ignored"
+  # shellcheck disable=SC2086  # AI_FLAGS is a flag list, split on purpose
+  "$ROOT/scripts/init_ai.sh" "$TARGET" $AI_FLAGS 2>&1 | tail -3
+fi
+
+if [ -n "$NEW_GIT" ]; then
   git -C "$TARGET" add -A
   git -C "$TARGET" commit -qm "chore: scaffold LLM-from-scratch learning blueprint
 

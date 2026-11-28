@@ -40,11 +40,15 @@
 #          loud and non-zero on purpose (ADR-036 §2.2's "visible gap, never
 #          silent" posture): an untested recovery path is a hypothesis.
 set -uo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RUNTIME_DIR="$HERE/../runtime"
 
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LAST_RUN_FILE="${CHAOS_MONGO_DRILL_LAST:-$MYAI_HOME/chaos-mongo-drill.last}"
 MONGO_TOOLS_IMAGE="${MONGO_TOOLS_IMAGE:-mongo:7}"
 DOCKER_BIN="${CHAOS_DOCKER_BIN:-docker}"

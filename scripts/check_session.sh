@@ -76,7 +76,7 @@ check_full() { # full status for one session
   if [ "${shared:-0}" -gt 0 ]; then
     echo "  ⚠ $shared other live session(s) share this project folder — activity, ctx and session id may be theirs"
   fi
-  if [ "$LANE_NAME" = agy ]; then
+  if [ "${LANE_PROFILE:-$LANE_NAME}" = agy ]; then
     echo "  (agy keeps no Claude transcript — screen below)"
     [ "$screen_n" -gt 0 ] || screen_n=15
   else

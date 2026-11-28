@@ -12,7 +12,8 @@
 #
 # Verification per object:
 #   1. download succeeds            (bucket reachable, object present)
-#   2. openssl decrypt succeeds     (passphrase correct, ciphertext intact)
+#   2. authenticate + decrypt       (v1: HMAC verified first — passphrase correct,
+#                                    object untampered; legacy: archive check)
 #   3. tar extraction succeeds      (payload intact)
 #   4. manifest.json kind=myai-backup
 #   5. brain repo (when present):   git fsck --full clean + resolvable HEAD
@@ -34,6 +35,8 @@ usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/offsite.sh
 . "$HERE/lib/offsite.sh" || { echo "✗ scripts/lib/offsite.sh missing — broken checkout" >&2; exit 2; }
+# shellcheck source=lib/offsite_crypt.sh
+. "$HERE/lib/offsite_crypt.sh" || { echo "✗ scripts/lib/offsite_crypt.sh missing — broken checkout" >&2; exit 2; }
 
 QUIET=0 KEY=""
 while [ $# -gt 0 ]; do
@@ -99,12 +102,16 @@ say "— drilling $(offsite_s3_url "$KEY") —"
 offsite_s3 get "$(offsite_s3_url "$KEY")" "$SCRATCH/object.enc" \
   || fail_drill "download failed: $(offsite_s3_url "$KEY")"
 
-# 2) decrypt — this is the check the local drills can't do: proves the
-#    passphrase on file actually opens what's in the bucket
-if ! openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
-    -in "$SCRATCH/object.enc" -out "$SCRATCH/plain.tar.gz" -pass env:OFFSITE_PP 2>/dev/null; then
-  fail_drill "decryption failed — wrong passphrase or corrupt ciphertext: $KEY"
-fi
+# 2) authenticate + decrypt — this is the check the local drills can't do:
+#    proves the passphrase on file opens what's in the bucket, and that the
+#    object is intact (v1: HMAC verified before decryption; legacy: archive
+#    validated, #651)
+rc=0; offsite_crypt_decrypt "$SCRATCH/object.enc" "$SCRATCH/plain.tar.gz" || rc=$?
+case "$rc" in
+  0) ;;
+  3) fail_drill "unrecognised offsite backup format (unknown header or newer format version): $KEY" ;;
+  *) fail_drill "decryption failed — wrong passphrase, or tampered / truncated object: $KEY" ;;
+esac
 
 # 3) extract
 mkdir -p "$SCRATCH/tree"

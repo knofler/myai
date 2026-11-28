@@ -226,6 +226,10 @@ You will see: `USAGE GUARD: EMERGENCY — 95% CAPACITY`. With the **default warn
 3. If the hard block IS enabled, only handoff writes pass — tell the user to commit/push manually.
 4. Tell user: "At 95% — handoff saved. Wrapping up / continue with another agent if needed."
 
+### 6a. API-billed doorway lane — metered, capped (generic)
+
+An API-billed lane (named by `MYAI_DOORWAY_LANE` in the operator defaults file, `scripts/lib/operator_names.sh`) is a **metered job lane**, not a chat seat. Never put a model in a loop on it; give it a hard monthly cap split into per-class caps, each with a model ceiling. It never holds `swarm-coordinator` while the decider or heavy lane is live, and never runs a mail watcher (`swarm_master.sh doorway-check` goes RED, `health_check.sh` FAILs). Incident steps: `RUNBOOK.md` §12. The budget tooling and figures are operator-specific (`documentation/operator/`).
+
 ---
 
 ## 7. Release & publish — npm AND the public mirror move together (MANDATORY)
@@ -301,7 +305,7 @@ The durable mailbox (`mail_send` / `mail_inbox`) is account-independent and neve
 - Launch `scripts/mail_watch.sh` as a **background task** (`run_in_background`, timeout 2h) at session start.
 - **RE-ARM on every exit.** The watcher exits only when it has printed new mail — handle the mail, then launch it again in the background. An un-re-armed watcher is a deaf idle session.
 
-**Addresses:** the watcher's default address set comes from `scripts/lib/session_registry.sh` → `session_default_addrs` — `host/repo`, `repo`, (opt-in `$MYAI_SESSION_ROLE`) `role`, and, for a session running a non-`default` lane (`session_profile`: `master` or a worker lane) **in the swarm repo** (`$SWARM_REPO`, default `ai_management`), `host/<lane>` too; the one session holding the swarm-coordinator lease also answers `host/coordinator` — the **same** set the mail-live hook watches, so both layers see identical mail. `host/<lane>` is what lets `tell <lane>` reach exactly that lane instead of the `host/repo` address every lane working the same repo shares (without it, a master and a worker side by side on one Mac only had one shared mailbox — a message to one silently woke, or was swallowed by, the other). A runner fire never answers `host/<worker-lane>` even from inside `claude-<worker-profile>`'s config dir (`MYAI_RUNNER_FIRE=1` excludes it — it is a queued task, not the operator's tech session). Pass an explicit JSON array as `$1` to override.
+**Addresses:** the watcher's default address set comes from `scripts/lib/session_registry.sh` → `session_default_addrs` — `host/repo`, `repo`, (opt-in `$MYAI_SESSION_ROLE`) `role`, and, for a session running a non-`default` lane (`session_profile`: `master` or a worker lane) **in the swarm repo** (`$SWARM_REPO`, default `ai_management`), `host/<lane>` too; lane sessions in the swarm repo also answer the bare `<lane>` (2026-11-05: mail to bare `personal` had no listener for a day); the one session holding the swarm-coordinator lease also answers `host/coordinator` — the **same** set the mail-live hook watches, so both layers see identical mail. `host/<lane>` is what lets `tell <lane>` reach exactly that lane instead of the `host/repo` address every lane working the same repo shares (without it, a master and a worker side by side on one Mac only had one shared mailbox — a message to one silently woke, or was swallowed by, the other). A runner fire never answers `host/<worker-lane>` even from inside `claude-<worker-profile>`'s config dir (`MYAI_RUNNER_FIRE=1` excludes it — it is a queued task, not the operator's tech session). Pass an explicit JSON array as `$1` to override.
 
 **No address collisions (2026-10-04).** An operator's terminal arrangement put master sessions in several workspace repos (plus worker sessions in others); with bare `host` and `host/<lane>` on every session, mail to `home-mac/master` surfaced in five master sessions (any could ack it first) and bare `home-mac` in ~11. Now: bare `host` is not watched by anyone; `host/<lane>` only by that lane's sessions in the swarm repo (a lane worktree `~/.myai/worktrees/ai_management/<task>` counts — `repo_id.sh`); and swarm role mail has a single-holder address — `swarm master take` (and the heartbeat tick, which heals it) records the holder in `~/.myai/swarm/coordinator.<host>.current`, `session_is_coordinator` gives ONLY that live session `host/coordinator`, and stepping down / losing the lease removes it. While a swarm is active `tell coordinator` and `tell <coordinator's lane>` (e.g. `tell master … --kind merge-go`) mail `host/coordinator` and ping that exact pid; with no swarm `tell coordinator` means master. Lane pings resolve among swarm-repo sessions only. The watcher re-derives its addresses each poll (an address gained mid-watch is watched without a re-arm), and on its first pass it REPORTS unacked mail to this session's direct addresses (`host/<lane>`, `host/coordinator` — `session_direct_addrs`) instead of seeding it silently: mail that landed between a watcher's exit and its re-arm used to be swallowed (three coordinator mails sat unseen for ~2 h).
 
@@ -311,9 +315,11 @@ The durable mailbox (`mail_send` / `mail_inbox`) is account-independent and neve
 
 **Mail headers are colour-coded fleet-wide**, so a scrollback shows direction at a glance: incoming prints a bold green `MAIL RECEIVED` header (`hooks/mail-live.sh`, `scripts/mail_watch.sh`, the session-start mailbox banner); outgoing prints a bold orange `MAIL SENT` header (`scripts/tell.sh`). `NO_COLOR` suppresses both.
 
+**Across the two Macs (operator rule 2026-11-06).** Each Mac's master reaches the OTHER Mac's master at `<other-host>/coordinator` (`config/swarm_hosts.txt` names the pair; `scripts/lib/swarm_hosts.sh` → `swarm_hosts_addr`). That is the address of the wrap-up step-0 handover (`scripts/wrap_handover.sh`, `kind=request`, alongside a live `SendMessage`): the office Mac hands its open items to the always-on home Mac before it sleeps, and the home Mac hands back the same way. The office boot then opens with "Overnight from <other Mac>" (`scripts/boot_overnight.sh`).
+
 **Mail discipline (operator rule, 2026-10-04).** Workers mail the coordinator — the active `swarm master` holder, or master when no swarm is running — ONLY for four things, always with the kind set: `tell --kind plan <coordinator> …` (a plan to approve), `--kind blocker` (stuck, or a claim conflict), `--kind merge-go` (branch/PR ready for the coordinator to merge), `--kind done` (task finished). Progress chatter, FYIs and "still working" notes do not go to the coordinator. While a swarm is active, `scripts/tell.sh` prints a WARNING when a worker session mails the coordinator's lane or master with no kind or another kind (it still sends — never blocks); the coordinator session itself may mail anything, and with no swarm active nothing is checked. Automated mail follows the same kinds: claim conflicts and unannounced config changes are `blocker`, `config_journal.sh note` is `done`.
 
-**Deaf lanes are woken, not forgotten (2026-10-04).** A session with no `mail_watch.sh` in its process tree (`lanes_has_watcher`) only sees mail when it happens to make a tool call — once idle, nothing reaches it (a new worker mailed its plan, then sat idle ~9 min and never saw the GO). While a swarm is active, two mechanical layers cover it: (1) `tell` to a **busy** deaf lane also schedules the deferred idle ping (as for agy), and that loop stops as soon as the mail is acked; (2) on every tick the **coordinator** sweeps the other live lanes (`sm_deaf_sweep` in `scripts/swarm_master.sh`) and types `check mail <id>` into any **idle** deaf lane holding unacked mail older than `SWARM_DEAF_AFTER` (120s) — once per mail, `kind=result` excluded, agy skipped (its agy-loop watches for it), `SWARM_DEAF_SWEEP=0` disables. Both only type a READ command; neither sends mail, so the no-auto-reply guarantee below holds. Arming the watcher is still the rule — this is the safety net.
+**Deaf lanes are woken, not forgotten (2026-10-04).** A session with no `mail_watch.sh` in its process tree (`lanes_has_watcher`) only sees mail when it happens to make a tool call — once idle, nothing reaches it (a new worker mailed its plan, then sat idle ~9 min and never saw the GO). While a swarm is active, two mechanical layers cover it: (1) `tell` to a **busy** lane — deaf or not, swarm or not, since 2026-11-06 — also schedules the deferred idle ping (as for agy), and that loop stops as soon as the mail is acked (a hooked lane that ends its turn without another tool call never sees the mail otherwise); (2) on every tick the **coordinator** sweeps the other live lanes (`sm_deaf_sweep` in `scripts/swarm_master.sh`) and types `check mail <id>` into any **idle** deaf lane holding unacked mail older than `SWARM_DEAF_AFTER` (120s) — once per mail, `kind=result` excluded, agy skipped (its agy-loop watches for it), `SWARM_DEAF_SWEEP=0` disables. Both only type a READ command; neither sends mail, so the no-auto-reply guarantee below holds. Arming the watcher is still the rule — this is the safety net.
 
 **Never auto-reply.** The watcher and the mail-live hook only READ and PRINT — neither has a send path. This is structural: a `kind=result` message can therefore never trigger another message, which is what stops agent-to-agent ping-pong. `tell` / `session_ping` are the only live pokes, and they are always operator/agent-initiated, never automatic.
 
@@ -323,3 +329,27 @@ The durable mailbox (`mail_send` / `mail_inbox`) is account-independent and neve
 
 ---
 
+
+### 10a. Mandatory boot check + roll call (operator 2026-11-02)
+
+Every session proves at start that it can actually work: `scripts/session_checkin.sh run`
+prints one 🟩/🟧/🟥 line each for **GATEWAY** (healthy, DB connected, not read-only),
+**MAIL** (a real send + ack to `<host>/coordinator`, `kind=checkin`) and **BRAIN**
+(`brain_status` answers; ≥5 unpushed commits = 🟧). Any 🟥 prints a banner naming the
+RUNBOOK mode. Warn-only, ≤ ~5 s even with the gateway down.
+
+- **Claude:** `hooks/session/39-session-checkin.sh` (this repo's settings + a per-profile
+  wrapper `~/.claude-session-checkin.sh` from `setup_org_dirs.sh`, so every repo).
+- **agy / Codex / Gemini:** step 0 of "On Session Start" in `AGENTS.md` / `GEMINI.md`
+  (`--agent agy|codex|gemini`); none has a session hook on this Mac yet.
+- **Roll call (decider):** `bash scripts/session_checkin.sh rollcall` mails `kind=rollcall`
+  to every live session in the registry, pings agy/gemini/codex tabs, waits 60 s
+  (`--wait N`) and prints who checked in. `session_checkin.sh list [--since MIN]` shows
+  the latest checkin per session without asking. Watchers ignore `kind=checkin` (it is
+  acked by its sender at once); `kind=rollcall` wakes them.
+
+## 11. Workstreams — keep your card current (MANDATORY, coordinator enforces)
+
+The myAI app opens on **Workstreams**: one card per piece of work, in plain words. Most of it is captured for you — a session's first real prompt, `plan`/`jam`/`wrap up` prompts (`hooks/workstream-capture.sh`), and every `tasks_*`, `swarm_plan`, `plan_set` call and recurring fire (`runtime/src/workstreams/capture.ts`). What capture can't know, you say with **`workstream_upsert`** whenever your stage or status changes: a plain one-or-two-sentence `statusLine` (what changed, what it means for the operator), the single `nextStep`, and any question only the operator can answer as `waitingOnOperator` (options + your recommendation — it shows in the pinned "Waiting on you" strip). **No PR numbers, hashes, test counts or tool names on the card** — they are stripped into Details; put them in `detail`. Pass `refs` (your session/plan/task ids) or the `streamId` so captures land on the same card.
+
+---

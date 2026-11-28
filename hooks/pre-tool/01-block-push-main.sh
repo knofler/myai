@@ -21,9 +21,20 @@ CMD=$(echo "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null)
 # Resolved relative to this hook: hooks/pre-tool → scripts (master) and
 # AI/hooks/pre-tool → AI/scripts (managed repos). Missing script → no lock.
 if [[ "$CMD" == *gh* && ( "$CMD" == *merge* || "$CMD" == *Merge* ) ]]; then
-  SHIP_LOCK="${SHIP_LOCK_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)/scripts/ship_lock.sh}"
-  if [[ -f "$SHIP_LOCK" ]] && printf '%s' "$CMD" | bash "$SHIP_LOCK" is-merge; then
-    if ! LOCK_OUT=$(bash "$SHIP_LOCK" check 2>&1); then
+  _FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+  # shellcheck source=/dev/null
+  [ -f "$_FW_RES" ] && . "$_FW_RES"
+  if [[ -n "${SHIP_LOCK_SCRIPT:-}" ]]; then
+    SHIP_LOCK="$SHIP_LOCK_SCRIPT"
+  elif command -v fw_script >/dev/null 2>&1; then
+    SHIP_LOCK="$(fw_script ship_lock.sh 2>/dev/null || true)"
+  else
+    SHIP_LOCK="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/ship_lock.sh"
+  fi
+  if [[ -n "$SHIP_LOCK" && -f "$SHIP_LOCK" ]] && printf '%s' "$CMD" | bash "$SHIP_LOCK" is-merge; then
+    # SHIP_LOCK_CMD: the heavy lane may merge a decider-requested PR into test
+    # (ship_lock.sh ship_lock_heavy_merge) — it needs the PR number from the command.
+    if ! LOCK_OUT=$(SHIP_LOCK_CMD="$CMD" bash "$SHIP_LOCK" check 2>&1); then
       echo "$LOCK_OUT" >&2
       echo "BLOCKED: swarm ship lock — only the coordinator merges PRs (gh pr merge). Open the PR and mail the coordinator." >&2
       exit 2

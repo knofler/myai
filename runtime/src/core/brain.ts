@@ -273,8 +273,19 @@ const IDEA_BRANCH = /^idea\//;
 
 // ── location resolution ──────────────────────────────────────────────────────
 
+/** True when <dir> is an ai_management framework checkout, not a state dir. */
+export function isFrameworkCheckout(dir: string): boolean {
+  return !!dir && existsSync(join(dir, 'scripts', 'lib', 'brain.sh')) && existsSync(join(dir, 'runtime'));
+}
+
+/**
+ * The per-user STATE dir (~/.myai). Mirrors scripts/lib/myai_home.sh: a
+ * MYAI_HOME that is a framework checkout (the old portable-compose meaning,
+ * still exported by some shells) is ignored.
+ */
 export function myaiHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.MYAI_HOME || join(homedir(), '.myai');
+  const h = env.MYAI_HOME || '';
+  return h && !isFrameworkCheckout(h) ? h : join(homedir(), '.myai');
 }
 
 export function resolveBrainDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -344,15 +355,77 @@ export function brainRemoteUrl(dir: string): string | undefined {
   return res.status === 0 ? res.stdout.trim() : undefined;
 }
 
-function netGitOk(dir: string, ...args: string[]): boolean {
+function netGit(dir: string, ...args: string[]): { ok: boolean; stderr: string } {
   const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: NET_TIMEOUT_MS });
-  return res.status === 0;
+  return { ok: res.status === 0, stderr: res.stderr ?? '' };
+}
+
+// ── push delegated to the host (2026-10-28, coordinator ruling) ──────────────
+// The gateway container deliberately has NO ssh binary and NO git credentials:
+// the HOST pushes the brain (the mail-watch loop's brain push, scripts/
+// mail_watch.sh → brain_host_push). So a failed fetch/push inside the gateway
+// is usually not "offline" — the store is fine and the host replicates it
+// within minutes. Reporting it as "origin unreachable (offline), N UNPUSHED"
+// scared every worker. 'delegated' = this process can't reach origin BY
+// DESIGN; 'offline' stays for a genuine network failure (as seen from a host).
+
+/** Minutes within which the host's brain push replicates a delegated commit. */
+export const HOST_PUSH_MINUTES = Number(process.env.BRAIN_HOST_PUSH_MINUTES) || 5;
+
+function onPath(bin: string, env: NodeJS.ProcessEnv): boolean {
+  return (env.PATH ?? '').split(':').some((d) => d && existsSync(join(d, bin)));
+}
+
+function inContainer(env: NodeJS.ProcessEnv): boolean {
+  return env.MYAI_IN_CONTAINER === '1' || existsSync('/.dockerenv');
+}
+
+/**
+ * Can THIS process talk to the brain's origin at all? 'delegated' when it
+ * can't by design — an ssh remote with no `ssh` on PATH (the gateway image),
+ * or BRAIN_PUSH_DELEGATED=1 — decided locally, with no network attempt (and
+ * no 2s timeout burned on every boot).
+ */
+export function brainTransport(url: string | undefined, env: NodeJS.ProcessEnv = process.env): 'ok' | 'delegated' {
+  if (env.BRAIN_PUSH_DELEGATED === '1') return 'delegated';
+  if (!url) return 'ok';
+  const ssh = /^(ssh:\/\/|[\w.-]+@[\w.-]+:)/.test(url);
+  return ssh && !onPath('ssh', env) ? 'delegated' : 'ok';
+}
+
+/**
+ * Why a network git op failed, from its stderr. Transport-missing errors are
+ * 'delegated' anywhere; credential errors are 'delegated' only inside a
+ * container (no keys there by design) — on a host they are a real problem the
+ * operator must see, so they stay 'offline'. Everything else is 'offline'.
+ */
+export function classifyNetFailure(stderr: string, containerized: boolean): 'delegated' | 'offline' {
+  if (/ssh: (not found|command not found)|cannot run ssh|unable to (run|fork|exec)[^\n]*ssh|exec: "?ssh"?: (executable file )?not found/i.test(stderr)) {
+    return 'delegated';
+  }
+  const credentials = /Permission denied \(publickey|could not read Username|terminal prompts disabled|Authentication failed|Host key verification failed/i;
+  return containerized && credentials.test(stderr) ? 'delegated' : 'offline';
+}
+
+/** Run a network git op; on failure, say whether it was delegated or offline. */
+export function netGitReason(dir: string, env: NodeJS.ProcessEnv, ...args: string[]): 'ok' | 'delegated' | 'offline' {
+  if (brainTransport(brainRemoteUrl(dir), env) === 'delegated') return 'delegated';
+  const res = netGit(dir, ...args);
+  return res.ok ? 'ok' : classifyNetFailure(res.stderr, inContainer(env));
+}
+
+/** What a 'delegated' result tells the caller, ready to show. */
+export function delegatedNote(ahead: number): string {
+  const what = ahead > 0 ? `${ahead} commit(s)` : 'New commits';
+  return `brain: committed — push delegated to the host (this gateway has no git transport, by design). ` +
+    `${what} replicate within ~${HOST_PUSH_MINUTES} min via the host's brain push; ` +
+    `run 'scripts/boot_sync.sh --no-gateway' on the host to push now.`;
 }
 
 export interface BrainSyncResult {
   synced: boolean;
   /** Why the sync didn't happen — absent when synced. */
-  reason?: 'no-brain' | 'no-remote' | 'offline' | 'dirty' | 'diverged';
+  reason?: 'no-brain' | 'no-remote' | 'offline' | 'delegated' | 'dirty' | 'diverged';
   /**
    * Commits local main has that origin/main doesn't, and vice versa — computed
    * from the refs on disk (local git op, no extra network). Present whenever a
@@ -400,6 +473,8 @@ export function brainSyncWarning(sync: BrainSyncResult): string | undefined {
   const behind = sync.behind ?? 0;
   const ahead = sync.ahead ?? 0;
   if (behind <= 0 && ahead <= 0) return undefined;
+  // No transport HERE by design (the gateway): the host pushes — not an alarm.
+  if (sync.reason === 'delegated') return delegatedNote(ahead);
   // Unreachable origin with a nonzero local delta: the counts are stale but the
   // UNPUSHED work is real, and nothing replicates it until a host-side push runs
   // (the gateway container has no ssh, so its own push can never succeed).
@@ -427,9 +502,8 @@ export function brainSyncPush(env: NodeJS.ProcessEnv = process.env): BrainSyncRe
   const dir = resolveBrainDir(env);
   if (!isBrainRepo(dir)) return { synced: false, reason: 'no-brain' };
   if (!brainRemoteUrl(dir)) return { synced: false, reason: 'no-remote' };
-  return netGitOk(dir, 'push', '-q', 'origin', 'main')
-    ? { synced: true }
-    : { synced: false, reason: 'offline' };
+  const r = netGitReason(dir, env, 'push', '-q', 'origin', 'main');
+  return r === 'ok' ? { synced: true } : { synced: false, reason: r, ...aheadBehind(dir, 'main', 'origin/main') };
 }
 
 /**
@@ -443,11 +517,12 @@ export function brainSyncPull(env: NodeJS.ProcessEnv = process.env): BrainSyncRe
   const dir = resolveBrainDir(env);
   if (!isBrainRepo(dir)) return { synced: false, reason: 'no-brain' };
   if (!brainRemoteUrl(dir)) return { synced: false, reason: 'no-remote' };
-  if (!netGitOk(dir, 'fetch', '-q', 'origin', 'main')) {
-    // Offline still reports counts, vs the LAST-KNOWN origin/main ref — a local
+  const fetched = netGitReason(dir, env, 'fetch', '-q', 'origin', 'main');
+  if (fetched !== 'ok') {
+    // Offline (or delegated) still reports counts, vs the LAST-KNOWN origin/main ref — a local
     // rev-list needing no network. See BrainSyncResult.ahead for why a bare
     // 'offline' was a silent-health bug rather than a harmless omission.
-    return { synced: false, reason: 'offline', ...aheadBehind(dir, 'main', 'origin/main') };
+    return { synced: false, reason: fetched, ...aheadBehind(dir, 'main', 'origin/main') };
   }
   const { ahead, behind } = aheadBehind(dir, 'main', 'origin/main');
   if (git(dir, 'rev-parse', '--abbrev-ref', 'HEAD') === 'main') {
@@ -896,7 +971,7 @@ export function brainStatus(env: NodeJS.ProcessEnv = process.env): BrainStatus {
         ahead: pull.ahead ?? 0,
         behind: pull.behind ?? 0,
         diverged: pull.reason === 'diverged',
-        verified: pull.reason !== 'offline',
+        verified: pull.reason !== 'offline' && pull.reason !== 'delegated',
         ...(pull.reason ? { reason: pull.reason } : {}),
         warning: brainSyncWarning(pull),
       },
@@ -925,6 +1000,12 @@ export interface BrainAtomMeta {
   /** UTC stamp from frontmatter (YYYYMMDDTHHMMSSZ). */
   written: string;
   sha8: string;
+  /** ADR-020 topic tag from the frontmatter, when the atom carries one. */
+  topic?: string;
+  /** The body's first heading (or first line) — a human title for cards. */
+  title?: string;
+  /** The body's opening text after the title, one line, ≤ EXCERPT_MAX chars. */
+  excerpt?: string;
   /** Code provenance recorded in the atom's frontmatter (BRAIN B5), if any. */
   code?: { repo?: string; branch?: string; sha?: string; commits: string[] };
 }
@@ -985,6 +1066,42 @@ function parseFrontmatter(raw: string): { meta: Record<string, string>; body: st
   return { meta, body: raw.slice(fm[0].length) };
 }
 
+const EXCERPT_MAX = 180;
+const TITLE_MAX = 120;
+
+/** Markdown → plain one-line text: drops heading/list/quote markers, `*`
+ *  emphasis, inline code ticks and link targets, and collapses whitespace. */
+function plainLine(md: string): string {
+  return md
+    .replace(/^\s{0,3}(#{1,6}|[-*+]|\d+\.|>)\s+/gm, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|\*|`)/g, '') // not `_`: snake_case names (ai_management) must survive
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+}
+
+/** A card's title + excerpt from an atom body (dashboard Brain "Written today").
+ *  Title = the first markdown heading, else the first non-empty line; excerpt =
+ *  what follows, flattened to one line. Either is omitted when empty. */
+export function atomPreview(body: string): { title?: string; excerpt?: string } {
+  const lines = body.split('\n');
+  const at = lines.findIndex((l) => l.trim() !== '');
+  if (at < 0) return {};
+  const heading = /^\s{0,3}#{1,6}\s+/.test(lines[at]);
+  const title = clip(plainLine(lines[at]), TITLE_MAX);
+  const rest = plainLine(lines.slice(at + 1).join('\n'));
+  const out: { title?: string; excerpt?: string } = {};
+  if (title) out.title = title;
+  if (rest) out.excerpt = clip(rest, EXCERPT_MAX);
+  // A body with no heading and one line: that line is the excerpt, not a title.
+  if (!heading && !rest && title) return { excerpt: clip(title, EXCERPT_MAX) };
+  return out;
+}
+
 /** Turn an atom filename `<ts>-<host>-<slug>-<sha8>.md` into a meta record,
  *  preferring the frontmatter where present (host/slug can contain dashes). */
 function readAtomMeta(dir: string, rel: string, kind: AtomKind, repo: string): BrainAtomMeta {
@@ -992,8 +1109,11 @@ function readAtomMeta(dir: string, rel: string, kind: AtomKind, repo: string): B
   const shaMatch = file.match(/-([0-9a-f]{8})\.md$/);
   const sha8 = shaMatch ? shaMatch[1] : '';
   let meta: Record<string, string> = {};
+  let preview: { title?: string; excerpt?: string } = {};
   try {
-    meta = parseFrontmatter(readFileSync(join(dir, rel), 'utf8')).meta;
+    const parsed = parseFrontmatter(readFileSync(join(dir, rel), 'utf8'));
+    meta = parsed.meta;
+    preview = atomPreview(parsed.body);
   } catch {
     // Unreadable atom → fall back to filename-derived fields (best effort).
   }
@@ -1006,6 +1126,8 @@ function readAtomMeta(dir: string, rel: string, kind: AtomKind, repo: string): B
     host: meta.host || '',
     written: meta.written || '',
     sha8,
+    ...(meta.topic ? { topic: meta.topic } : {}),
+    ...preview,
   };
   const commits = meta['code-commits'] ? meta['code-commits'].split(/\s+/).filter(Boolean) : [];
   if (meta['code-repo'] || meta['code-branch'] || meta['code-sha'] || commits.length) {

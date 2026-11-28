@@ -12,6 +12,7 @@ import { TenantProvider } from '@/lib/tenant-context';
 import { TenantCookieSync } from '@/components/tenant-cookie-sync';
 import { ThemeProvider } from '@/lib/theme-context';
 import { BRAND_THEME_COLOR } from '@/lib/theme';
+import { PWA_ICONS, startupImages, v } from '@/lib/pwa';
 import './globals.css';
 
 // Applies the resolved theme class before first paint so there's no
@@ -39,33 +40,81 @@ const THEME_BOOT_SCRIPT = `
 // image). NEXT_PUBLIC_SITE_URL overrides for a custom hosted domain; myai.dev
 // is the canonical domain already used by the SVG proof/share cards (see
 // lib/proof-card.ts / lib/welcome-card.ts).
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://myai.dev';
+const SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL || 'https://myai.bluegreyboxes.com').replace(/\/$/, '');
+const SITE_TITLE = 'myAI — Mission Control for AI Agents';
+const SITE_DESCRIPTION =
+  'Multi-agent mission control where Claude, Codex and Gemini share one memory in git, with live telemetry, task queues and overnight runners.';
+
+const softwareJsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'myAI',
+  url: SITE_URL,
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'Web, macOS, Linux',
+  description: SITE_DESCRIPTION,
+  image: `${SITE_URL}/opengraph-image`,
+  publisher: {
+    '@type': 'Organization',
+    name: 'Blue Grey Boxes',
+    url: 'https://bluegreyboxes.com',
+  },
+};
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: 'myAI — Mission Control',
-  description: 'AI Management Framework — Mission Control Dashboard',
+  title: {
+    default: SITE_TITLE,
+    template: '%s · myAI',
+  },
+  description: SITE_DESCRIPTION,
   applicationName: 'myAI',
-  manifest: '/manifest.webmanifest',
+  alternates: { canonical: '/' },
+  openGraph: {
+    type: 'website',
+    locale: 'en_AU',
+    url: '/',
+    siteName: 'myAI',
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: [{ url: '/opengraph-image', width: 1200, height: 630, alt: SITE_TITLE }],
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: ['/opengraph-image'],
+  },
+  robots: { index: true, follow: true },
+  manifest: v('/manifest.webmanifest'),
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
     title: 'myAI',
+    startupImage: startupImages,
   },
   icons: {
-    // ORDER MATTERS. favicon.svg is the REDUCED cut (title bar + big >_, no
-    // output lines) and is declared first so the browser tab gets it: measured
-    // at 16x16, icon.svg's nine output bars and three small dots collapse into
-    // grey mush. icon.svg stays the full-detail master — it feeds the 192/512
-    // PNGs and the apple-touch icon, where the detail reads properly.
+    // ORDER MATTERS. favicon.svg is the REDUCED cut (vermilion tile, single
+    // white "m") and is declared first so the browser tab gets it: at 16-32px
+    // the full "myAI" wordmark collapses. icon.svg is the master (vermilion
+    // tile + SF Rounded "myAI") — it feeds the 192/512 PNGs; apple-touch-icon
+    // and icon-maskable are full-bleed cuts of the same design.
     icon: [
-      { url: '/favicon.svg', type: 'image/svg+xml' },
-      { url: '/icon-32.png', sizes: '32x32', type: 'image/png' },
-      { url: '/icon-192.png', sizes: '192x192', type: 'image/png' },
-      { url: '/icon-512.png', sizes: '512x512', type: 'image/png' },
+      { url: v('/favicon.svg'), type: 'image/svg+xml' },
+      { url: v('/icon-32.png'), sizes: '32x32', type: 'image/png' },
+      { url: PWA_ICONS.icon192, sizes: '192x192', type: 'image/png' },
+      { url: PWA_ICONS.icon512, sizes: '512x512', type: 'image/png' },
     ],
-    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180' }],
+    // Every icon URL carries ?v=ICON_VERSION (lib/pwa.ts) so phones fetch new art after a change.
+    // Home-screen icon at a versioned FILENAME (lib/pwa.ts PWA_ICONS): iOS keeps a saved icon per host.
+    apple: [{ url: PWA_ICONS.touch, sizes: '180x180' }],
+    // Older iOS looks for the precomposed name. /apple-touch-icon.png and
+    // /apple-touch-icon-180x180.png also sit at the root for clients that probe without a <link>.
+    other: [{ rel: 'apple-touch-icon-precomposed', url: PWA_ICONS.touch, sizes: '180x180' }],
   },
+  // Next 16 renders appleWebApp.capable as `mobile-web-app-capable` only; iOS still reads the
+  // apple- name to open a home-screen app standalone even when the manifest is unreachable.
+  other: { 'apple-mobile-web-app-capable': 'yes' },
 };
 
 export const viewport: Viewport = {
@@ -84,6 +133,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
       <head>
         {/* eslint-disable-next-line react/no-danger */}
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
+        {/* eslint-disable-next-line react/no-danger */}
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(softwareJsonLd).replace(/</g, '\\u003c') }}
+        />
       </head>
       <body className="min-h-screen flex">
         <NextIntlClientProvider locale={locale} messages={messages}>

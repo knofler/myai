@@ -33,7 +33,7 @@ import type { NotifyEvent } from './event-bus.js';
 import { sseManager } from './sse-manager.js';
 import { recordNotification } from './notifier.js';
 import { getPreferences, eventEnabled, isQuietHours } from './preferences.js';
-import { sendPushIfInactive } from './web-push.js';
+import { sendPushIfInactive, sendPushToTenant } from './web-push.js';
 import { sendEmailIfInactive } from './email-notify.js';
 import { sendSlackIfInactive } from './slack-notify.js';
 import { registerEvent, shouldDeliverToChannel } from './dedup.js';
@@ -86,7 +86,11 @@ async function handleEvent(event: NotifyEvent): Promise<void> {
   //    for push, SMTP for email).
   if (allowed && !isQuietHours(prefs)) {
     if (prefs.push && shouldDeliverToChannel(event.tenantId, event.type, subject, 'push')) {
-      await sendPushIfInactive(event.tenantId, event);
+      // "Needs you" events (notifications/operator.ts) reach the phone even
+      // while a dashboard tab is open on the Mac; everything else only when
+      // nobody has the app open.
+      if (event.data?.urgent === true) await sendPushToTenant(event.tenantId, event);
+      else await sendPushIfInactive(event.tenantId, event);
     }
     if (prefs.email && shouldDeliverToChannel(event.tenantId, event.type, subject, 'email')) {
       await sendEmailIfInactive(event.tenantId, event);

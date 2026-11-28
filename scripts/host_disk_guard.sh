@@ -28,12 +28,16 @@
 # Usage: host_disk_guard.sh [--check]   (--check: report only — kill/prune nothing)
 # Tests: scripts/tests/test_host_disk_guard.sh (HOST_DISK_GUARD_LIB_ONLY=1).
 set -u
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 HDG_HELD_GB="${HOST_DISK_HELD_GB:-5}"
 HDG_WARN_GB="${HOST_DISK_WARN_FREE_GB:-50}"
 HDG_CRIT_GB="${HOST_DISK_CRIT_FREE_GB:-20}"
 HDG_AUTOKILL="${HOST_DISK_AUTOKILL:-SimRenderServer}"
-HDG_LOG="${HOST_DISK_GUARD_LOG:-${MYAI_HOME:-$HOME/.myai}/logs/host-disk-guard.log}"
+HDG_LOG="${HOST_DISK_GUARD_LOG:-$(myai_state_home)/logs/host-disk-guard.log}"
 HDG_CHECK_ONLY=0
 
 # ── touchpoints (overridable in tests) ───────────────────────────────────────

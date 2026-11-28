@@ -380,7 +380,7 @@ if [ "$MODE" = "greenfield" ]; then
       *)           c_warn ".mcp.json left untouched ($_mcp_out)" ;;
     esac
     # Default = myai + context7 only. Other servers (templates/mcp-optional.json:
-    # shadcn-ui, playwright, dropbox, github, vercel) are opt-in, one name per
+    # shadcn-ui, playwright, dropbox, github, vercel, cairn) are opt-in, one name per
     # line (or `all`) in ~/.myai/mcp-optional.conf (task-b1287c56).
     # shellcheck source=scripts/lib/mcp_optional.sh
     . "$SCRIPT_DIR/lib/mcp_optional.sh"
@@ -508,8 +508,14 @@ PYEOF
       [ -e "$ABS_TARGET/$_f" ] && git -C "$ABS_TARGET" add "$_f" 2>/dev/null || true
     done
     if ! git -C "$ABS_TARGET" diff --cached --quiet 2>/dev/null; then
-      git -C "$ABS_TARGET" commit -m "chore(myai): add kernel CLAUDE.md + .claude/settings.json + .mcp.json + gitignore .myai-local" >/dev/null 2>&1 || true
-      c_ok "Committed kernel CLAUDE.md + .claude/settings.json + .mcp.json + .gitignore"
+      if git -C "$ABS_TARGET" commit -m "chore(myai): add kernel CLAUDE.md + .claude/settings.json + .mcp.json + gitignore .myai-local" >/dev/null 2>&1; then
+        c_ok "Committed kernel CLAUDE.md + .claude/settings.json + .mcp.json + .gitignore"
+      else
+        # Usually no git identity yet (a fresh machine): the files are staged,
+        # not committed — say so and how to finish (G2 F6).
+        c_warn "Staged the kernel files but could not commit them (is your git identity set?)."
+        c_warn "  Finish with: git config --global user.name \"Your Name\" && git config --global user.email you@example.com && git -C \"$ABS_TARGET\" commit -m \"chore(myai): add myAI kernel\""
+      fi
     fi
   else
     c_warn "Not a git repo — .myai-local ignore rule written but nothing committed"

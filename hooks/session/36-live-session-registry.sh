@@ -15,16 +15,19 @@ set +e
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 
-for _lib in "$ROOT/scripts/lib/session_registry.sh" "$ROOT/AI/scripts/lib/session_registry.sh"; do
-  # shellcheck source=/dev/null
-  [ -f "$_lib" ] && . "$_lib" && break
-done
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+_lib=""
+if command -v fw_lib >/dev/null 2>&1; then _lib="$(fw_lib session_registry.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_lib" ] && [ -f "$_lib" ] && . "$_lib"
 command -v session_registry_write >/dev/null 2>&1 || exit 0
 
-for _ridlib in "$ROOT/scripts/lib/repo_id.sh" "$ROOT/AI/scripts/lib/repo_id.sh"; do
-  # shellcheck source=/dev/null
-  [ -f "$_ridlib" ] && . "$_ridlib" && break
-done
+_ridlib=""
+if command -v fw_lib >/dev/null 2>&1; then _ridlib="$(fw_lib repo_id.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_ridlib" ] && [ -f "$_ridlib" ] && . "$_ridlib"
 if command -v canonical_repo_id >/dev/null 2>&1; then
   REPO=$(canonical_repo_id "$ROOT")
 else

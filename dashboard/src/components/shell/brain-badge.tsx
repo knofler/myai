@@ -9,6 +9,7 @@
 
 import { useEffect, useState } from 'react';
 import { Tooltip } from '@/components/ui/tooltip';
+import { MAC_ONLY_SHORT } from '@/lib/mac-only';
 
 interface BrainBadgeData {
   sha: string | null;
@@ -61,7 +62,7 @@ export function BrainBadge() {
 
   const tip =
     sha === null
-      ? 'myAI brain — gateway unreachable'
+      ? `myAI brain — ${MAC_ONLY_SHORT}`
       : `brain ${data?.branch ?? 'main'} @ ${sha}${
           score !== null ? ` · health ${score}/100${grade ? ` (${grade})` : ''}` : ''
         }`;

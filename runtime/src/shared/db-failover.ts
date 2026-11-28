@@ -1,4 +1,4 @@
-import type { Schema } from 'mongoose';
+import type { Model, Query, Schema } from 'mongoose';
 
 // ── Read-side DB failover state (MONGO_MIRROR.md follow-up) ──────────────
 // When the primary (Atlas) is unreachable at boot AND the operator opted in
@@ -49,6 +49,56 @@ export function activateDbFailover(info: {
 /** Clear failover state (tests + a future reconnect-to-primary path). */
 export function resetDbFailover(): void {
   state = { active: false, mode: 'local' };
+  writable = new Set();
+  journalSink = null;
+}
+
+// ── Writable allowlist + replay journal (2026-11-02) ─────────────────────
+// An office firewall that blocks outbound TCP 27017 left every lane on one
+// Mac read-only for days, mail included. MYAI_DB_FAILOVER_WRITABLE names the
+// collections (e.g. "mailbox_messages,tasks") that stay WRITABLE during
+// failover; everything else is still rejected. Each allowed write is
+// journalled (FAILOVER_JOURNAL_COLLECTION in the local DB) so it can be
+// replayed to Atlas once the primary is back — RUNBOOK mode 3b.
+
+export const FAILOVER_JOURNAL_COLLECTION = 'failover_journal';
+
+export interface FailoverJournalEntry {
+  at: Date;
+  collection: string;
+  op: string;
+  /** `_id`s for document saves. */
+  ids?: unknown[];
+  /** The query filter for update/delete ops. */
+  filter?: unknown;
+}
+
+let writable = new Set<string>();
+let journalSink: ((e: FailoverJournalEntry) => void) | null = null;
+
+export function setFailoverWritableCollections(names: Iterable<string>): void {
+  writable = new Set([...names].map((n) => n.trim().toLowerCase()).filter(Boolean));
+}
+
+export function getFailoverWritableCollections(): string[] {
+  return [...writable].sort();
+}
+
+/** Where allowed failover writes are recorded (db.ts wires a raw-driver insert). */
+export function setFailoverJournalSink(sink: ((e: FailoverJournalEntry) => void) | null): void {
+  journalSink = sink;
+}
+
+function isWritable(collection: string | undefined): boolean {
+  return !!collection && writable.has(collection.toLowerCase());
+}
+
+function journal(entry: Omit<FailoverJournalEntry, 'at'>): void {
+  try {
+    journalSink?.({ at: new Date(), ...entry });
+  } catch {
+    // best-effort: a journal failure must not fail the write it records
+  }
 }
 
 // ── Read-only enforcement ────────────────────────────────────────────────
@@ -87,20 +137,30 @@ const WRITE_QUERY_OPS = [
 
 /**
  * Global mongoose plugin (registered in connectDB before models compile):
- * a no-op while failover is inactive; rejects all writes while it is.
+ * a no-op while failover is inactive; while it is, rejects every write
+ * except to the writable allowlist, and journals those.
  */
 export function readOnlyGuardPlugin(schema: Schema): void {
   schema.pre('save', function (next) {
-    if (state.active) return next(new DbReadOnlyError('save'));
+    if (!state.active) return next();
+    const collection = (this.constructor as Model<unknown>).collection?.name;
+    if (!isWritable(collection)) return next(new DbReadOnlyError('save'));
+    journal({ collection: collection as string, op: 'save', ids: [this._id] });
     next();
   });
-  schema.pre('insertMany', function (next: (err?: Error) => void) {
-    if (state.active) return next(new DbReadOnlyError('insertMany'));
+  schema.pre('insertMany', function (this: Model<unknown>, next: (err?: Error) => void) {
+    if (!state.active) return next();
+    const collection = this.collection?.name;
+    if (!isWritable(collection)) return next(new DbReadOnlyError('insertMany'));
+    journal({ collection: collection as string, op: 'insertMany' });
     next();
   });
   for (const op of WRITE_QUERY_OPS) {
-    schema.pre(op, function (next) {
-      if (state.active) return next(new DbReadOnlyError(op));
+    schema.pre(op, function (this: Query<unknown, unknown>, next) {
+      if (!state.active) return next();
+      const collection = this.model?.collection?.name;
+      if (!isWritable(collection)) return next(new DbReadOnlyError(op));
+      journal({ collection: collection as string, op, filter: this.getFilter() });
       next();
     });
   }

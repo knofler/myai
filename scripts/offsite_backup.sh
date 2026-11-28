@@ -7,7 +7,7 @@
 # Distinct from scripts/myai_backup.sh (single-machine snapshot to a local
 # .tar.gz — this script REUSES it to build the snapshot) and from the gateway
 # Mongo DR tooling (ADR-037: task/plan data). This is the OFFSITE leg: the
-# snapshot is AES-256 encrypted client-side, pushed to a BYO bucket, and
+# snapshot is encrypted AND authenticated client-side, pushed to a BYO bucket, and
 # pruned remotely by per-host retention count.
 #
 #   ./scripts/offsite_backup.sh                        # snapshot → encrypt → upload → prune
@@ -24,7 +24,10 @@
 # exit 2, not a silent unencrypted upload.
 #
 # Object name:  myai-offsite-<host>-<YYYYMMDD-HHMMSS>.tar.gz.enc
-# Cipher:       openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -salt
+# Format:       v1 = "MYAIOFB" + version byte + salt + AES-256-CBC ciphertext +
+#               HMAC-SHA256 tag (encrypt-then-MAC, PBKDF2-derived separate keys);
+#               a wrong passphrase or any tampering fails before anything is
+#               written. Legacy "Salted__" objects still restore. scripts/lib/offsite_crypt.sh
 # Recovery:     --fetch latest --out b.tar.gz  →  myai restore b.tar.gz
 # Status file:  $MYAI_HOME/offsite-backup.last (mirrors the .last convention)
 #
@@ -36,6 +39,8 @@ usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/offsite.sh
 . "$HERE/lib/offsite.sh" || { echo "✗ scripts/lib/offsite.sh missing — broken checkout" >&2; exit 2; }
+# shellcheck source=lib/offsite_crypt.sh
+. "$HERE/lib/offsite_crypt.sh" || { echo "✗ scripts/lib/offsite_crypt.sh missing — broken checkout" >&2; exit 2; }
 
 MODE=backup
 QUIET=0 FETCH_KEY="" OUT=""
@@ -63,6 +68,7 @@ if ! offsite_configured; then
 fi
 
 command -v openssl >/dev/null 2>&1 || { echo "✗ openssl not found — required for client-side encryption" >&2; exit 2; }
+command -v "$OFFSITE_CRYPT_PY" >/dev/null 2>&1 || { echo "✗ python3 not found — required for the authenticated (HMAC) backup format" >&2; exit 2; }
 
 if ! offsite_resolve_passphrase; then
   echo "✗ OFFSITE_S3_BUCKET is set but no passphrase source is configured" >&2
@@ -98,21 +104,16 @@ if [ "$MODE" = "fetch" ]; then
     echo "✗ download failed: $(offsite_s3_url "$KEY")" >&2
     exit 1
   fi
+  # offsite_crypt_decrypt authenticates a v1 object (HMAC) BEFORE decrypting;
+  # a legacy object is decrypted and accepted only as a real myai-backup
+  # archive (#651). Either way a failed fetch leaves no file behind.
+  rc=0; offsite_crypt_decrypt "$STAGE/fetched.enc" "$STAGE/fetched.tar.gz" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) echo "✗ $KEY is not a recognised offsite backup format (unknown header or newer format version)" >&2; exit 1 ;;
+    *) echo "✗ decryption failed for $KEY — wrong passphrase, or the object was tampered with / truncated" >&2; exit 1 ;;
+  esac
   mkdir -p "$(dirname "$OUT")"
-  # openssl's exit code alone does not prove the key was right. A wrong key is
-  # not detected because AES-CBC has no integrity check: it "decrypts" with exit 0 whenever the
-  # garbage happens to end in valid PKCS#7 padding (~1 in 256 — measured 8/2000;
-  # the CI flake of 2026-10-27). Decrypt into the stage, accept it only when it
-  # is a real myai-backup archive (gzip tar carrying manifest.json), and only
-  # then move it to --out — a failed fetch never leaves a file behind.
-  if ! openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 \
-      -in "$STAGE/fetched.enc" -out "$STAGE/fetched.tar.gz" -pass env:OFFSITE_PP 2>/dev/null \
-     || ! tar -tzf "$STAGE/fetched.tar.gz" >"$STAGE/fetched.list" 2>/dev/null \
-     || ! grep -qE '^(\./)?manifest\.json$' "$STAGE/fetched.list"; then
-    rm -f "$STAGE/fetched.tar.gz"
-    echo "✗ decryption failed for $KEY — wrong passphrase or corrupt object" >&2
-    exit 1
-  fi
   mv -f "$STAGE/fetched.tar.gz" "$OUT"
   if [ "$QUIET" = "1" ]; then
     printf '%s\n' "$OUT"
@@ -137,9 +138,13 @@ if ! bash "$HERE/myai_backup.sh" --out "$STAGE/plain.tar.gz" --quiet >/dev/null;
   exit 1
 fi
 
-# 2) encrypt client-side — the bucket only ever sees ciphertext
-openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -salt \
-  -in "$STAGE/plain.tar.gz" -out "$STAGE/$OBJECT" -pass env:OFFSITE_PP
+# 2) encrypt + authenticate client-side (format v1) — the bucket only ever sees
+#    ciphertext, and any change to it is detected on fetch
+if ! offsite_crypt_encrypt "$STAGE/plain.tar.gz" "$STAGE/$OBJECT"; then
+  write_status "FAIL" "" "encryption failed"
+  echo "✗ encryption failed — nothing uploaded" >&2
+  exit 1
+fi
 
 # 3) upload
 if ! offsite_s3 put "$STAGE/$OBJECT" "$(offsite_s3_url "$OBJECT")"; then

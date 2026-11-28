@@ -174,6 +174,16 @@ VERCELIGNORE
   if [[ -f ".vercel/project.json" ]]; then
     VERCEL_PROJECT_ID=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.vercel/project.json','utf8')).projectId)")
     ok "Vercel project ID: $VERCEL_PROJECT_ID"
+    # Connect GitHub + production branch = main, verified (incident 2026-11-24).
+    GH_SLUG_MP="$(git remote get-url origin 2>/dev/null | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')"
+    if [[ -n "$GH_SLUG_MP" ]]; then
+      # shellcheck source=scripts/lib/vercel_git.sh
+      source "$(dirname "${BASH_SOURCE[0]}")/lib/vercel_git.sh"
+      if vercel_git_ensure "$PWD" "$GH_SLUG_MP"; then ok "Vercel ↔ GitHub linked, production = main"
+      else warn "Vercel Git link NOT verified — merges to main will not auto-deploy prod"; fi
+    else
+      warn "No GitHub origin — Vercel cannot deploy from Git; add a remote and re-run"
+    fi
   fi
 
   echo ""

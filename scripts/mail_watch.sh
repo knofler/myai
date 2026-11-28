@@ -94,7 +94,9 @@ try:
 except Exception:
     sys.exit(3)
 for m in msgs:
-    if m.get("acked"):
+    # kind=checkin is the boot check round trip (session_checkin.sh),
+    # acked by its sender at once — never wake a session for it.
+    if m.get("acked") or m.get("kind") == "checkin":
         continue
     print(m["messageId"] + "\t" + m.get("from", "?") + "\t" + m.get("subject", "").replace("\n", " ").replace("\t", " ")[:160] + "\t" + str(m.get("to", "")))
 '
@@ -166,6 +168,54 @@ mail_watch_swarm_tick() {
   bash "$MW_HERE/swarm_master.sh" tick 2>/dev/null || true
 }
 
+# mail_watch_brain_push — the HOST pushes the brain (coordinator ruling
+# 2026-10-28): the gateway container has no ssh and no keys by design, so its
+# brain_commit/brain_merge leave main ahead of origin and report "push
+# delegated to the host". Every watcher loop therefore checks, at most once per
+# BRAIN_PUSH_EVERY seconds per host (default 300 — the "~5 min" the gateway
+# promises, runtime HOST_PUSH_MINUTES), whether the brain is ahead of the
+# last-known origin/main (a local rev-list, no network) and, only then, pushes.
+# A rejected push (origin moved) is left to `resync`'s brain converge. Quiet:
+# output goes to ~/.myai/logs/brain-host-push.log. BRAIN_HOST_PUSH=0 disables.
+# OVERRIDABLE in tests.
+mail_watch_brain_push() {
+  [ "${BRAIN_HOST_PUSH:-1}" = 1 ] || return 0
+  [ -f "$MW_HERE/lib/brain.sh" ] || return 0
+  local home stamp now last every
+  home="${MYAI_USER_DIR:-$HOME/.myai}"
+  stamp="$home/state/brain-host-push.$(hostname -s 2>/dev/null || echo host).stamp"
+  every="${BRAIN_PUSH_EVERY:-300}"
+  now="$(date +%s)"
+  last="$(cat "$stamp" 2>/dev/null || echo 0)"
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$every" ] || return 0
+  mkdir -p "$home/state" "$home/logs" 2>/dev/null || true
+  printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+  (
+    # shellcheck source=/dev/null
+    . "$MW_HERE/lib/brain.sh" >/dev/null 2>&1 || exit 0
+    d="$(brain_dir 2>/dev/null)" || exit 0
+    [ -d "$d/.git" ] || exit 0
+    ahead="$(git -C "$d" rev-list --count origin/main..main 2>/dev/null)" || exit 0
+    case "$ahead" in ''|0|*[!0-9]*) exit 0 ;; esac
+    {
+      printf '%s brain %s commit(s) ahead of origin/main — pushing\n' "$(date '+%F %T')" "$ahead"
+      brain_sync_push
+    } >> "$home/logs/brain-host-push.log" 2>&1
+  ) || true
+}
+
+# mail_watch_plans_sync — keep the app's Plans pages current: hand
+# scripts/plans_sync.sh --tick (self-throttled to PLANS_SYNC_EVERY, default
+# 600s per host; quiet, logs to ~/.myai/logs/plans-sync.log) to the
+# background so a slow import never delays mail. PLANS_SYNC=0 disables.
+# OVERRIDABLE in tests.
+mail_watch_plans_sync() {
+  [ "${PLANS_SYNC:-1}" = 1 ] || return 0
+  [ -f "$MW_HERE/plans_sync.sh" ] || return 0
+  ( bash "$MW_HERE/plans_sync.sh" --tick >/dev/null 2>&1 & ) >/dev/null 2>&1 || true
+}
+
 mail_watch_run() {
   local addrs poll
   addrs="$(mail_watch_addrs "${1:-}")"
@@ -197,6 +247,8 @@ mail_watch_run() {
     fi
     if mail_watch_poll "$addrs"; then return 0; fi
     mail_watch_swarm_tick
+    mail_watch_brain_push
+    mail_watch_plans_sync
     sleep "$poll"
   done
 }

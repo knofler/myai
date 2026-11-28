@@ -1,23 +1,5 @@
 name: myai
 
-x-gh-runner-slot: &gh-runner-slot
-  build:
-    context: ./ci/runner
-    args:
-      RUNNER_VERSION: "2.336.0"
-      RUNNER_ARCH: "arm64"
-      NODE_VERSION: "22.23.2"
-  image: myai-gh-runner:2.336.0
-  restart: unless-stopped
-  # Same reasons as gh-runner above: no docker.sock, not on myai-net, a 60s
-  # grace so run.sh can release its GitHub session.
-  stop_grace_period: 60s
-  logging:
-    driver: json-file
-    options:
-      max-size: "10m"
-      max-file: "3"
-
 services:
   gateway:
     build: ./runtime
@@ -61,6 +43,8 @@ services:
       # known credential (SECURITY, task-7f8b20a3). An empty value here is
       # refused by the gateway's config loader when TENANT_ENFORCE=true.
       - GATEWAY_LOCAL_TOKEN=${GATEWAY_LOCAL_TOKEN:-}
+      # Workstreams: templates + the cheap model for free-text results (operator pick 2026-10-28).
+      - WORKSTREAM_WRITER=${WORKSTREAM_WRITER:-model}
       # v1 G6: director lanes FALLBACK for when no swarm-coordinator lease is live
       # (fresh boot, no swarm). The live lease is always the primary source
       # (runtime/src/swarm/roles.ts). Comma/space separated; unset = `default`.
@@ -213,6 +197,77 @@ services:
     networks:
       - myai-net
 
+  # Token-free swarm COMMS carrier: holds its own mail-router:<host> lease as
+  # "<host>/mail/<container-id>" (never swarm-coordinator), routes the
+  # coordinator inbox by config/mail_routes.txt, escalates unmatched mail to the
+  # heavy lane, wakes the decider only for decisions. No model call. Logs:
+  # `docker logs myai-mail`. Default profile — it starts with the stack.
+  mail:
+    build: ./mail
+    image: myai-mail:latest
+    container_name: myai-mail
+    # Least privilege: only the gateway token reaches this container (compose
+    # interpolates it from .env at run time — never baked into the image, and
+    # no other .env secret is exposed). Missing token → the router logs
+    # config-error and stays idle.
+    environment:
+      - GATEWAY_LOCAL_TOKEN=${GATEWAY_LOCAL_TOKEN:-}
+      # This Mac's `hostname -s` — the lease key/holder host. Set per Mac:
+      # morning_boot.sh exports it on `up`; or put MYAI_HOST= in .env.
+      - MYAI_HOST=${MYAI_HOST:-}
+      - MAIL_ROUTER_GATEWAY_URL=http://gateway:3100/mcp
+      - MAIL_ROUTER_CONFIG_DIR=/app/config
+      # Tunables (documented in .env.example); keep BEAT and TELEMETRY_MAX_AGE
+      # under the dashboard's 120 s down cutoff.
+      - MAIL_ROUTER_POLL=${MAIL_ROUTER_POLL:-20}
+      - MAIL_ROUTER_TTL=${MAIL_ROUTER_TTL:-600}
+      - MAIL_ROUTER_BEAT_EVERY=${MAIL_ROUTER_BEAT_EVERY:-60}
+      - MAIL_ROUTER_TELEMETRY_MAX_AGE=${MAIL_ROUTER_TELEMETRY_MAX_AGE:-90}
+      - MAIL_ROUTER_DEADLANE_SKIP=${MAIL_ROUTER_DEADLANE_SKIP-}
+      - MAIL_ROUTER_DEADLANE_GRACE=${MAIL_ROUTER_DEADLANE_GRACE:-900}
+    volumes:
+      - ./config:/app/config:ro
+    mem_limit: 64m
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      # Lease held AND the last inbox poll < 2 min old.
+      test: ["CMD", "/app/mail_router.sh", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 15s
+    restart: unless-stopped
+    networks:
+      - myai-net
+
+  # Token-free keep-warm pinger (mail-41121d22 Job 2, 2026-11-26): GETs every
+  # URL in config/warm_urls.txt every WARM_PING_INTERVAL s (default 300) so
+  # cold-starting apps (SignDoc) answer fast. curl only — no model, no secrets,
+  # no network beyond the listed URLs. Logs: `docker logs myai-warm`.
+  warm:
+    image: curlimages/curl:8.11.1
+    container_name: myai-warm
+    entrypoint: ["/bin/sh", "/app/scripts/warm_ping.sh"]
+    environment:
+      - WARM_URLS_FILE=/app/config/warm_urls.txt
+      - WARM_PING_INTERVAL=${WARM_PING_INTERVAL:-300}
+    volumes:
+      - ./scripts/warm_ping.sh:/app/scripts/warm_ping.sh:ro
+      - ./config/warm_urls.txt:/app/config/warm_urls.txt:ro
+    mem_limit: 16m
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/app/scripts/warm_ping.sh", "health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+    networks:
+      - myai-net
+
   mongo:
     image: mongo:7
     container_name: myai-mongo
@@ -285,6 +340,7 @@ services:
       - gh-runner-config:/home/runner/actions-runner
     mem_limit: ${GH_RUNNER_MEM_LIMIT:-4g}
     cpus: ${GH_RUNNER_CPUS:-4.0}
+    shm_size: "1gb" # Chromium in CI jobs (Docker default /dev/shm is 64 MB)
     # run.sh needs longer than Docker's 10s default to release its session with
     # GitHub. Too short and the next start loops on "A session for this runner
     # already exists" until GitHub expires the stale one.
@@ -294,126 +350,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-  # ── Runner SLOTS (2026-10-22): every self-hosted runner on this host, for ANY
-  # repo, is one of these services in THIS file and THIS project (myai) — never
-  # a second compose file or project. A runner defined elsewhere under -p myai
-  # is an orphan here and `down --remove-orphans` destroys it (see above).
-  #
-  # The slots are generic (no repo names ship in this file). scripts/
-  # runner_selfhosted.sh maps slot → repo/instance in the per-host state file
-  # ~/.myai/runners/slots.<host> and drives ONE slot per call with its
-  # GH_RUNNER_<n>_* values: container myai-gh-runner-<repo>[-N], volume
-  # <repo>-gh-runner-config[-N], runner name myai-<host>[-N], mem/cpus = this
-  # host's budget (config/gh_runner_mem.txt) split across its runners.
-  #
-  # Each slot has its OWN profile, which nothing activates: `--profile ci up`,
-  # the app `up` and boot never start an unconfigured slot. Targeting a slot by
-  # name (`docker compose -p myai up -d gh-runner-<n>`) is the only way in.
-  gh-runner-1:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-1"]
-    container_name: ${GH_RUNNER_1_CONTAINER:-myai-gh-runner-slot-1}
-    environment:
-      REPO_URL: "${GH_RUNNER_1_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_1_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_1_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_1_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-1-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_1_MEM:-4g}
-    cpus: ${GH_RUNNER_1_CPUS:-4.0}
-  gh-runner-2:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-2"]
-    container_name: ${GH_RUNNER_2_CONTAINER:-myai-gh-runner-slot-2}
-    environment:
-      REPO_URL: "${GH_RUNNER_2_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_2_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_2_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_2_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-2-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_2_MEM:-4g}
-    cpus: ${GH_RUNNER_2_CPUS:-4.0}
-  gh-runner-3:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-3"]
-    container_name: ${GH_RUNNER_3_CONTAINER:-myai-gh-runner-slot-3}
-    environment:
-      REPO_URL: "${GH_RUNNER_3_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_3_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_3_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_3_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-3-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_3_MEM:-4g}
-    cpus: ${GH_RUNNER_3_CPUS:-4.0}
-  gh-runner-4:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-4"]
-    container_name: ${GH_RUNNER_4_CONTAINER:-myai-gh-runner-slot-4}
-    environment:
-      REPO_URL: "${GH_RUNNER_4_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_4_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_4_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_4_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-4-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_4_MEM:-4g}
-    cpus: ${GH_RUNNER_4_CPUS:-4.0}
-  gh-runner-5:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-5"]
-    container_name: ${GH_RUNNER_5_CONTAINER:-myai-gh-runner-slot-5}
-    environment:
-      REPO_URL: "${GH_RUNNER_5_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_5_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_5_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_5_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-5-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_5_MEM:-4g}
-    cpus: ${GH_RUNNER_5_CPUS:-4.0}
-  gh-runner-6:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-6"]
-    container_name: ${GH_RUNNER_6_CONTAINER:-myai-gh-runner-slot-6}
-    environment:
-      REPO_URL: "${GH_RUNNER_6_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_6_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_6_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_6_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-6-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_6_MEM:-4g}
-    cpus: ${GH_RUNNER_6_CPUS:-4.0}
-  gh-runner-7:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-7"]
-    container_name: ${GH_RUNNER_7_CONTAINER:-myai-gh-runner-slot-7}
-    environment:
-      REPO_URL: "${GH_RUNNER_7_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_7_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_7_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_7_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-7-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_7_MEM:-4g}
-    cpus: ${GH_RUNNER_7_CPUS:-4.0}
-  gh-runner-8:
-    <<: *gh-runner-slot
-    profiles: ["gh-runner-8"]
-    container_name: ${GH_RUNNER_8_CONTAINER:-myai-gh-runner-slot-8}
-    environment:
-      REPO_URL: "${GH_RUNNER_8_REPO_URL:-}"
-      RUNNER_TOKEN: "${GH_RUNNER_8_TOKEN:-}"
-      RUNNER_NAME: "${GH_RUNNER_8_NAME:-}"
-      RUNNER_LABELS: "${GH_RUNNER_8_LABELS:-self-hosted,linux,ARM64,myai-local}"
-    volumes:
-      - gh-runner-8-config:/home/runner/actions-runner
-    mem_limit: ${GH_RUNNER_8_MEM:-4g}
-    cpus: ${GH_RUNNER_8_CPUS:-4.0}
 
 volumes:
   myai-mongo-data:
@@ -436,24 +372,6 @@ volumes:
     # registration). runner_selfhosted.sh sets GH_RUNNER_VOLUME=<repo>-gh-runner-config
     # for any other repo so each runner's registration lives in its own volume.
     name: ${GH_RUNNER_VOLUME:-ai_gh-runner-config}
-  # Runner slot volumes — name-pinned per slot by runner_selfhosted.sh (an
-  # existing runner keeps its registration volume when it moves into a slot).
-  gh-runner-1-config:
-    name: ${GH_RUNNER_1_VOLUME:-myai-gh-runner-slot-1-config}
-  gh-runner-2-config:
-    name: ${GH_RUNNER_2_VOLUME:-myai-gh-runner-slot-2-config}
-  gh-runner-3-config:
-    name: ${GH_RUNNER_3_VOLUME:-myai-gh-runner-slot-3-config}
-  gh-runner-4-config:
-    name: ${GH_RUNNER_4_VOLUME:-myai-gh-runner-slot-4-config}
-  gh-runner-5-config:
-    name: ${GH_RUNNER_5_VOLUME:-myai-gh-runner-slot-5-config}
-  gh-runner-6-config:
-    name: ${GH_RUNNER_6_VOLUME:-myai-gh-runner-slot-6-config}
-  gh-runner-7-config:
-    name: ${GH_RUNNER_7_VOLUME:-myai-gh-runner-slot-7-config}
-  gh-runner-8-config:
-    name: ${GH_RUNNER_8_VOLUME:-myai-gh-runner-slot-8-config}
 
 networks:
   myai-net:

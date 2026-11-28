@@ -105,6 +105,11 @@ const COMMANDS = [
     desc: 'Run preflight checks: docker (+engine), node, claude CLI, ANTHROPIC_API_KEY, cloud reachability, ollama availability, brain freshness, mongo mirror schedule (+last run), ports free. --dry-run previews the safe auto-fixes; --fix applies them idempotently (backfill non-secret .env keys from .env.example, redeploy statusline, correct runner cadence, pull latest gateway image) — never touches secrets or restarts the shared stack (--json for CI/scripts; exit 0 = passed)' },
   { name: 'root', args: '[args...]', handler: root,
     desc: 'Print the installed ai-management module path — the framework-as-module resolver a kernel-only repo (no per-repo AI/ copy) uses to find agents/skills/hooks/rule bodies. Fails loud (exit 1) if the resolved dir is not a valid install, so safety hooks never silently go missing (--json for scripts)' },
+  // myai-cap:hook — capability marker. The .claude/settings.json shims grep the
+  // installed CLI file for it and fall back to running the hook script directly
+  // when it is absent (older CLIs). Never remove it (scripts/lib/hook_shim.py).
+  { name: 'hook', args: '[options] <name> [-- args...]', handler: hookCommand,
+    desc: 'Run a framework hook directly from the installed ai-management package (ADR-041 — zero per-repo AI/ copy). Flags: --timed (wrap with timed_hook.sh), --fail-closed (missing hook/spawn failure prints to stdout+stderr and exits 2), --fail-open (warns to stderr and exits 0), --list, --version-check <min>' },
   { name: 'release', args: '[args...]', script: 'myai_release.sh',
     desc: 'One-command release cut: `release [patch|minor|major]` bumps package.json + CHANGELOG.md from Conventional Commits, clean-room-validates (shell unit suite + publish_guard.sh leak scan + a Docker install/smoke check), and commits locally — any validation failure auto-reverts the bump. `release --tag` (run on main after the commit merges) tags + pushes the release and prints the `gh release create` follow-up. --dry-run previews; --skip-tests/--skip-guard/--skip-docker skip a validation stage; --json for scripts' },
   { name: 'completions', args: '<shell>', handler: completions,
@@ -158,7 +163,11 @@ function resolvePathArg(extraArgs) {
 }
 
 function dispatch(cmd, extraArgs) {
-  if (cmd.handler) return cmd.handler(extraArgs) ? 0 : 1;
+  if (cmd.handler) {
+    const res = cmd.handler(extraArgs);
+    if (typeof res === 'number') return res;
+    return res ? 0 : 1;
+  }
   if (cmd.docker) return runDocker(cmd.docker, extraArgs);
   if (cmd.script) {
     const args = cmd.args === '[path]' ? resolvePathArg(extraArgs) : extraArgs;
@@ -234,6 +243,9 @@ const DOCTOR_EXPLAIN = {
   'MCP mode': {
     why: 'The gateway is not answering, so agents fall back to the local brain server: brain and recall work, but the rest of the myAI tools are missing.',
     fix: 'Run `myai up`, then restart your agent so it reconnects to the gateway.' },
+  'gateway access': {
+    why: 'A wrap handover is only durable if the gateway can send mail, write the handoff, commit to the brain and store memory, and read the handoff back. A missing tool or a failed round trip means the next machine boots without it.',
+    fix: 'Run `myai up` (or rebuild the gateway) so every handover tool is listed; if it says the brain is unpushed, run `scripts/boot_sync.sh --no-gateway`.' },
   'brain freshness': {
     why: 'The brain is where sessions are saved. If it is missing or unchanged for a week, your agent starts without recent context.',
     fix: 'Run `myai brain init` if it is missing; otherwise end sessions with a wrap-up so they commit to the brain.' },
@@ -258,12 +270,21 @@ const DOCTOR_EXPLAIN = {
   'swarm master': {
     why: 'Each device has one master session that coordinates the others; without one, parallel sessions are not coordinated.',
     fix: 'Run `myai swarm master set` and pick your main agent profile.' },
+  'myai token': {
+    why: 'A local gateway runs on this machine but ~/.myai/.env has no GATEWAY_LOCAL_TOKEN, so local clients are refused (401) and may start a duplicate stack.',
+    fix: 'Run `myai setup --machine`; it copies the token from the local gateway into ~/.myai/.env.' },
+  'shell MYAI_HOME': {
+    why: 'A shell start-up file exports MYAI_HOME as the myAI framework folder. MYAI_HOME means your per-user state folder (~/.myai), so tools that read it can look in the wrong place.',
+    fix: 'Run `myai setup --machine`; it backs up the file and renames the export to MYAI_FRAMEWORK_DIR. Open a new shell afterwards.' },
   'runner backlog well': {
     why: 'The task runner draws background work from this list; when it runs low a planning task refills it.',
     fix: 'Usually nothing to do. If it stays low, check the task runner logs.' },
   'session hook timing': {
     why: 'Slow start-up hooks delay every new agent session.',
     fix: 'Run `myai doctor --json` to see the timing, then disable or speed up the slowest hook.' },
+  'hook resolution': {
+    why: 'One or more safety or session hooks cannot resolve from the installed ai-management package, leaving safety rails broken or blocking tools.',
+    fix: 'Reinstall with `npm i -g ai-management@latest`, refresh repo shims, and re-run `myai doctor`.' },
   'scripts/ directory': {
     why: 'The install is incomplete: the CLI cannot find its scripts.',
     fix: 'Reinstall with `npm i -g ai-management`.' },
@@ -875,6 +896,17 @@ function runDoctorChecks() {
     gw.up ? `gateway — full tool set (${gw.url})`
       : `offline — agents get the local brain server (brain + recall only); \`myai up\` and restart the agent for the full tool set`);
 
+  // Gateway access for durable wrap handovers (HANDOVER_VERIFIED 2026-11-26):
+  // tools/list carries every tool a handover needs AND a handoff_read round trip
+  // works. Only meaningful while the gateway is up; offline is already the
+  // 'MCP mode' warning above, so it is not repeated as a FAIL here.
+  if (gw.up) {
+    const ga = spawnSync('bash', [path.join(SCRIPTS_DIR, 'handover.sh'), 'gateway-check'], { encoding: 'utf8', timeout: 60000 });
+    const gaLine = (String((ga && ga.stdout) || '').split('\n').find((l) => l.startsWith('GATEWAY_ACCESS=')) || '').replace('GATEWAY_ACCESS=', '');
+    check('gateway access', ga && ga.status === 0 ? true : ga && ga.status === 3 ? 'fail' : 'warn',
+      gaLine || `handover.sh gateway-check gave no answer (rc=${ga ? ga.status : 'n/a'})`);
+  }
+
   const brain = brainFreshness();
   check('brain freshness', brain.exists ? (brain.ageDays !== null && brain.ageDays > 7 ? 'warn' : true) : 'warn',
     !brain.exists ? `no brain repo at ${brain.dir} — run \`myai brain init\` (degraded-read needs it)`
@@ -935,6 +967,22 @@ function runDoctorChecks() {
   const swarm = swarmMasterStatus();
   check('swarm master', swarm.status === 'ok' ? true : swarm.status, swarm.detail);
 
+  // ── per-user paths (scripts/machine_paths.sh check — read-only; the same
+  //    code `myai setup --machine` applies). Warn-only: both have a one-command fix.
+  {
+    const mp = spawnSync('bash', [path.join(SCRIPTS_DIR, 'machine_paths.sh'), 'check'], { encoding: 'utf8', timeout: 15000 });
+    const rows = {};
+    for (const line of String((mp && mp.stdout) || '').split('\n')) {
+      const [st, name, ...rest] = line.split('\t');
+      if (name) rows[name] = { st, detail: rest.join('\t') };
+    }
+    for (const [name, label] of [['myai-token', 'myai token'], ['shell-rc', 'shell MYAI_HOME']]) {
+      const r = rows[name];
+      if (!r) check(label, 'warn', 'machine_paths.sh check gave no answer');
+      else check(label, r.st === 'WARN' ? 'warn' : true, r.detail);
+    }
+  }
+
   // ── runner-backlog WELL health — warn-only: queue_topup.sh already
   //    auto-enqueues a PLANNER task when this drops low, but only from inside
   //    its own cycle. Surface the same well health here so a human running
@@ -969,6 +1017,18 @@ function runDoctorChecks() {
       + `${over ? ` — OVER budget (${timing.budgetMs}ms)` : ` (budget ${timing.budgetMs}ms)`}`
       + ` — slowest: ${slow}`
       + (timing.failures.length ? ` — failed: ${timing.failures.join(', ')}` : ''));
+  }
+
+  // ── hook resolution (ADR-041 Step 4) — FAIL if package hook libs/hooks are
+  //    incomplete OR any hook command in this repo's .claude/settings.json
+  //    cannot resolve against the installed ai-management package.
+  {
+    const topDir = top.status === 0 ? (top.stdout || '').trim() : '';
+    const candidateRepo = process.env.MYAI_DOCTOR_REPO
+      || (fs.existsSync(path.join(process.cwd(), '.claude', 'settings.json')) ? process.cwd()
+        : (topDir && fs.existsSync(path.join(topDir, '.claude', 'settings.json')) ? topDir : null));
+    const hr = hookResolutionStatus(candidateRepo, REPO_ROOT);
+    allOk &= check('hook resolution', hr.ok ? true : 'fail', hr.detail);
   }
 
   // ── packaged framework files ─────────────────────────────────────────────
@@ -1540,6 +1600,309 @@ function completions(extraArgs) {
   return true;
 }
 
+// ── hook: single-source hook dispatcher (ADR-041) ───────────────────────────
+// Every repo's .claude/settings.json / .codex/hooks.json invokes hooks through
+// `myai hook [options] <name> [-- args...]`, resolving scripts, libraries, and
+// framework configs strictly from this installed `ai-management` package.
+// Zero per-repo AI/ copy, zero fallback to a master checkout path.
+const HOOK_ALIASES = Object.freeze({
+  'notify-telegram': ['scripts', 'notify-telegram.sh'],
+  'notify-telegram.sh': ['scripts', 'notify-telegram.sh'],
+});
+
+function compareSemver(a, b) {
+  const parse = (v) => String(v || '').replace(/^v/i, '').split('-')[0].split('.').map((n) => parseInt(n, 10));
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.length < 3 || pb.length < 3 || pa.some(Number.isNaN) || pb.some(Number.isNaN)) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function resolveHookPath(name, pkgRoot = REPO_ROOT) {
+  const raw = String(name || '').trim();
+  if (!raw || raw.includes('\0') || raw.includes('\\') || path.isAbsolute(raw)) {
+    return { ok: false, reason: 'traversal', target: raw };
+  }
+  const segments = raw.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) {
+    return { ok: false, reason: 'traversal', target: raw };
+  }
+  const resolvedRoot = path.resolve(pkgRoot);
+  if (Object.prototype.hasOwnProperty.call(HOOK_ALIASES, raw)) {
+    const aliasPath = path.resolve(resolvedRoot, ...HOOK_ALIASES[raw]);
+    if (!aliasPath.startsWith(resolvedRoot + path.sep)) {
+      return { ok: false, reason: 'traversal', target: raw };
+    }
+    if (fs.existsSync(aliasPath) && fs.statSync(aliasPath).isFile()) {
+      return { ok: true, path: aliasPath };
+    }
+    return { ok: false, reason: 'missing', target: raw };
+  }
+
+  const hooksDir = path.resolve(resolvedRoot, 'hooks');
+  const candidates = raw.endsWith('.sh') ? [raw] : [raw, `${raw}.sh`];
+  for (const rel of candidates) {
+    const candidate = path.resolve(hooksDir, rel);
+    if (!candidate.startsWith(hooksDir + path.sep)) {
+      return { ok: false, reason: 'traversal', target: raw };
+    }
+    if (fs.existsSync(candidate)) {
+      try {
+        if (fs.statSync(candidate).isFile()) return { ok: true, path: candidate };
+      } catch {
+        /* ignore stat race */
+      }
+    }
+  }
+  return { ok: false, reason: 'missing', target: raw };
+}
+
+function listHooks(pkgRoot = REPO_ROOT) {
+  const hooksDir = path.resolve(pkgRoot, 'hooks');
+  const out = [];
+  function walk(dir, prefix) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      if (!prefix && ent.name === 'hook_share') continue;
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full, rel);
+      else if (ent.isFile() && ent.name.endsWith('.sh')) out.push(rel);
+    }
+  }
+  walk(hooksDir, '');
+  for (const alias of Object.keys(HOOK_ALIASES)) {
+    if (!alias.endsWith('.sh') && resolveHookPath(alias, pkgRoot).ok) out.push(alias);
+  }
+  return out.sort();
+}
+
+function hookResolutionStatus(repoRoot, pkgRoot = REPO_ROOT) {
+  const rootDir = path.resolve(pkgRoot);
+  const failures = [];
+  for (const reqRel of [
+    path.join('scripts', 'lib', 'framework_resolve.sh'),
+    path.join('scripts', 'lib', 'ai_notes.sh'),
+    path.join('hooks', 'pre-tool', '18-ai-notes-guard.sh'),
+  ]) {
+    if (!fs.existsSync(path.join(rootDir, reqRel))) {
+      failures.push(`package missing ${reqRel}`);
+    }
+  }
+  const available = listHooks(rootDir);
+  if (available.length === 0) failures.push('no hooks found in installed package');
+
+  let checked = 0;
+  const settingsPath = repoRoot ? path.join(repoRoot, '.claude', 'settings.json') : null;
+  if (settingsPath && fs.existsSync(settingsPath)) {
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    } catch (e) {
+      failures.push(`unreadable .claude/settings.json: ${e.message}`);
+    }
+    if (data && typeof data === 'object') {
+      const minVer = data.$myai_min_version;
+      if (minVer) {
+        const cmp = compareSemver(PKG.version, minVer);
+        if (cmp === null || cmp < 0) {
+          failures.push(`installed ai-management@${PKG.version} < required $myai_min_version ${minVer}`);
+        }
+      }
+      const myaiRe = /\bmyai\s+hook\b([^;&|\n]*)/;
+      const relRe = /(^|[\s;&|(])(\.\/|\.\.\/)?(AI\/)?(hooks|scripts)\//;
+      const projRe = /"?\$CLAUDE_PROJECT_DIR"?\/(AI\/)?(hooks|scripts)\/([^\s"';&|]+)/g;
+      for (const [ev, groups] of Object.entries(data.hooks || {})) {
+        if (!Array.isArray(groups)) continue;
+        for (const g of groups) {
+          for (const h of (g && Array.isArray(g.hooks) ? g.hooks : [])) {
+            const cmd = h && typeof h.command === 'string' ? h.command.trim() : '';
+            if (!cmd) continue;
+            const m = cmd.match(myaiRe);
+            if (m) {
+              checked += 1;
+              const tokens = m[1].trim().split(/\s+/).filter(Boolean);
+              let name = null;
+              for (let i = 0; i < tokens.length; i += 1) {
+                const t = tokens[i];
+                if (t === '--') {
+                  if (!name && i + 1 < tokens.length) name = tokens[i + 1];
+                  break;
+                }
+                if (t === '--timed' || t === '--fail-closed' || t === '--fail-open' || t === '--list') continue;
+                if (t === '--version-check') { i += 1; continue; }
+                if (t.startsWith('--version-check=') || t.startsWith('-')) continue;
+                name = t;
+                break;
+              }
+              if (!name) failures.push(`${ev}: myai hook missing hook name`);
+              else if (!resolveHookPath(name, rootDir).ok) failures.push(`${ev}: unresolvable myai hook '${name}'`);
+            } else if (relRe.test(cmd)) {
+              checked += 1;
+              failures.push(`${ev}: relative hook path (${cmd.slice(0, 60)})`);
+            } else {
+              let pm;
+              projRe.lastIndex = 0;
+              while ((pm = projRe.exec(cmd)) !== null) {
+                checked += 1;
+                const rel = `${pm[1] || ''}${pm[2]}/${pm[3]}`;
+                if (!fs.existsSync(path.join(repoRoot, rel))) {
+                  failures.push(`${ev}: missing target '${rel}'`);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      checked,
+      failures,
+      detail: `${failures.slice(0, 3).join('; ')} — reinstall: npm i -g ai-management@latest`,
+    };
+  }
+  const detail = checked > 0
+    ? `${checked} hook command(s) resolved (${available.length} available in ai-management@${PKG.version})`
+    : `package OK (${available.length} hooks available in ai-management@${PKG.version})`;
+  return { ok: true, checked, failures: [], detail };
+}
+
+function emitHookFailure(failMode, msg) {
+  if (failMode === 'closed') {
+    console.log(msg);
+    console.error(msg);
+    return 2;
+  }
+  if (failMode === 'open') {
+    console.error(`WARN: ${msg}`);
+    return 0;
+  }
+  console.error(msg);
+  return 1;
+}
+
+function hookCommand(rawArgs, opts = {}) {
+  const args = Array.isArray(rawArgs) ? rawArgs : [];
+  const pkgRoot = path.resolve(opts.pkgRoot || process.env.MYAI_TEST_PKG_ROOT || REPO_ROOT);
+  const pkgVersion = opts.pkgVersion || PKG.version;
+
+  let timed = false;
+  let failMode = null; // 'closed' | 'open' | null
+  let listMode = false;
+  let minVersion = null;
+  let hookName = null;
+  const hookArgs = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') {
+      const rest = args.slice(i + 1);
+      if (hookName == null) {
+        hookName = rest[0] || null;
+        hookArgs.push(...rest.slice(1));
+      } else {
+        hookArgs.push(...rest);
+      }
+      break;
+    }
+    if (hookName != null) {
+      hookArgs.push(a);
+      continue;
+    }
+    if (a === '--timed') { timed = true; continue; }
+    if (a === '--fail-closed') { failMode = 'closed'; continue; }
+    if (a === '--fail-open') { failMode = 'open'; continue; }
+    if (a === '--list') { listMode = true; continue; }
+    if (a === '--version-check') {
+      minVersion = args[i + 1] || '';
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--version-check=')) {
+      minVersion = a.slice('--version-check='.length);
+      continue;
+    }
+    if (a.startsWith('-')) {
+      return emitHookFailure(failMode, `myai hook: unknown option '${a}'`);
+    }
+    hookName = a;
+  }
+
+  if (minVersion !== null) {
+    const cmp = compareSemver(pkgVersion, minVersion);
+    if (cmp === null) {
+      console.error(`myai hook: invalid version '${minVersion}' (installed: ${pkgVersion})`);
+      return 2;
+    }
+    if (cmp < 0) {
+      const msg = `myai hook: installed ai-management@${pkgVersion} is older than required >=${minVersion} — upgrade: npm i -g ai-management@latest`;
+      return emitHookFailure(failMode || 'closed', msg);
+    }
+    if (!listMode && !hookName) return 0;
+  }
+
+  if (listMode) {
+    for (const h of listHooks(pkgRoot)) console.log(h);
+    return 0;
+  }
+
+  if (!hookName) {
+    return emitHookFailure(failMode, 'myai hook: missing hook name (usage: myai hook [--timed] [--fail-closed|--fail-open] <name> [-- args...])');
+  }
+
+  const resolved = resolveHookPath(hookName, pkgRoot);
+  if (!resolved.ok) {
+    const why = resolved.reason === 'traversal'
+      ? `BLOCKED: myai hook rejected invalid hook path '${hookName}' (path traversal is not allowed).`
+      : `BLOCKED: myai hook '${hookName}' not found in installed ai-management@${pkgVersion} (${pkgRoot}). Reinstall: npm i -g ai-management@latest && myai doctor`;
+    return emitHookFailure(failMode, why);
+  }
+
+  const childEnv = {
+    ...process.env,
+    MYAI_PKG_ROOT: pkgRoot,
+    MYAI_PKG_VERSION: pkgVersion,
+    MYAI_HOOKS_DIR: path.join(pkgRoot, 'hooks'),
+    MYAI_LIB_DIR: path.join(pkgRoot, 'scripts', 'lib'),
+    MYAI_SCRIPTS_DIR: path.join(pkgRoot, 'scripts'),
+    MYAI_CONFIG_DIR: path.join(pkgRoot, 'config'),
+  };
+
+  let spawnArgs = [resolved.path, ...hookArgs];
+  if (timed) {
+    const timedWrapper = path.join(pkgRoot, 'hooks', 'hook_share', 'timing', 'timed_hook.sh');
+    if (fs.existsSync(timedWrapper)) {
+      spawnArgs = [timedWrapper, resolved.path, ...hookArgs];
+    } else {
+      console.error(`WARN: myai hook: timed_hook.sh not found under ${pkgRoot}; running '${hookName}' untimed`);
+    }
+  }
+
+  const res = spawnSync('bash', spawnArgs, {
+    stdio: 'inherit',
+    cwd: process.cwd(),
+    env: childEnv,
+  });
+
+  if (res.error) {
+    const msg = `BLOCKED: myai hook failed to spawn bash for '${hookName}' (${res.error.code || res.error.message}). Reinstall: npm i -g ai-management@latest && myai doctor`;
+    return emitHookFailure(failMode, msg);
+  }
+  if (res.status == null) {
+    return failMode === 'closed' ? 2 : failMode === 'open' ? 0 : 1;
+  }
+  return res.status;
+}
+
 // ── commander path (used when the dep is installed) ──────────────────────────
 function runWithCommander(Command) {
   const program = new Command();
@@ -1593,7 +1956,9 @@ function helpRequestedFor(args) {
   if (!Array.isArray(args) || args.length < 2) return null;
   const c = COMMANDS.find((x) => x.name === args[0]);
   if (!c) return null;
-  return args.slice(1).some((a) => a === '-h' || a === '--help') ? c : null;
+  const dashDash = args.indexOf('--');
+  const check = dashDash === -1 ? args.slice(1) : args.slice(1, dashDash);
+  return check.some((a) => a === '-h' || a === '--help') ? c : null;
 }
 
 function printCommandHelp(c) {
@@ -1633,7 +1998,7 @@ function runFallback(argv) {
 // `config` is exempt too: it is the tool that CREATES/edits ~/.myai/config, so
 // auto-triggering the interactive setup wizard on its absence would both block
 // scripted `config set` runs and gate the front-end on the very file it manages.
-const SETUP_EXEMPT_COMMANDS = new Set(['setup', 'doctor', 'root', 'completions', 'repos', '__repos', 'config']);
+const SETUP_EXEMPT_COMMANDS = new Set(['setup', 'doctor', 'root', 'hook', 'completions', 'repos', '__repos', 'config']);
 
 function needsAutoSetup(argv) {
   const args = argv.slice(2);
@@ -1669,6 +2034,11 @@ function main() {
   if (helpCmd) {
     printCommandHelp(helpCmd);
     process.exit(0);
+  }
+  // Fast-path for `myai hook` (ADR-041): skips commander and auto-setup checks
+  // so PreToolUse / PostToolUse / SessionStart hooks pay minimal startup cost.
+  if (process.argv[2] === 'hook') {
+    process.exit(hookCommand(process.argv.slice(3)));
   }
   if (needsAutoSetup(process.argv)) autoRunSetup(process.argv);
   else dockerPendingReminder(process.argv);
@@ -1711,6 +2081,12 @@ module.exports = {
   moduleRoot,
   root,
   MODULE_MARKERS,
+  HOOK_ALIASES,
+  compareSemver,
+  resolveHookPath,
+  listHooks,
+  hookCommand,
+  hookResolutionStatus,
   COMPLETION_SHELLS,
   completions,
   generateBashCompletion,

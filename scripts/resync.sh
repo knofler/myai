@@ -245,6 +245,23 @@ if [ "$DO_BRAIN" = 1 ]; then
   fi
 fi
 
+# ------------------------------------------------------- HANDOVER queue --
+# A wrap handover written while the gateway was down sits in
+# state/handover_queue/ (HANDOVER_VERIFIED 2026-11-26). Send it now. Silent
+# when the queue is empty; a dry run only counts it.
+HQDIR="$ROOT/state/handover_queue"
+if [ "$DO_BRAIN" = 1 ] && [ -d "$HQDIR" ] && ls "$HQDIR"/*.json >/dev/null 2>&1; then
+  if [ -n "$DRY" ]; then
+    say "handover: DRY — $(find "$HQDIR" -maxdepth 1 -name '*.json' | wc -l | tr -d ' ') queued wrap handover(s) would be replayed"
+  elif [ -f "$ROOT/scripts/handover.sh" ]; then
+    HQ="$(bash "$ROOT/scripts/handover.sh" replay 2>&1 | grep -m1 '^HANDOVER_REPLAY=' | sed 's/^HANDOVER_REPLAY=//')"
+    case "$HQ" in
+      OK*) say "handover: queued wrap handover sent ($HQ)" ;;
+      *)   say "handover: 🟧 ${HQ:-replay failed} — still queued in state/handover_queue/" ;;
+    esac
+  fi
+fi
+
 if [ "$NEEDS_OPERATOR" != 0 ]; then
   say "resync: NEEDS OPERATOR — see the ⚠ line(s) above."
   exit 1

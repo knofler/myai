@@ -353,6 +353,14 @@ export const TOOL_CAPS: Readonly<Record<string, Capability>> = Object.freeze({
   runner_heartbeat: 'work',
   runner_liveness: 'read',
   worker_lane_status: 'read',
+  workstream_list: 'read',
+  workstream_get: 'read',
+  workstream_upsert: 'work',
+  workstream_touch: 'work',
+  plan_doc_list: 'read',
+  plan_doc_get: 'read',
+  plan_doc_upsert: 'work',
+  plan_doc_sync: 'work',
   // Runner-backlog well cursor (task-e9163eb9) — the cross-machine consumed-
   // count replacing the gitignored, machine-local config/.runner_backlog.cursor.
   backlog_cursor_get: 'read',
@@ -461,6 +469,7 @@ export const TOOL_CAPS: Readonly<Record<string, Capability>> = Object.freeze({
   // Notifications
   notifications_send: 'work',
   notifications_history: 'read',
+  operator_notify: 'work',
   notifications_test: 'work',
   // Brain (content = work, reads = read — mirrors tasks/plans rungs)
   brain_status: 'read',

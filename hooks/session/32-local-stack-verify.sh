@@ -29,9 +29,14 @@ if [ -f /.dockerenv ] || [ -n "$MYAI_IN_CONTAINER" ]; then
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-SCRIPT="$ROOT/scripts/verify_local_stack.sh"
-[ -f "$SCRIPT" ] || SCRIPT="$ROOT/AI/scripts/verify_local_stack.sh"   # managed-repo layout
-[ -x "$SCRIPT" ] || exit 0
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+SCRIPT=""
+if command -v fw_script >/dev/null 2>&1; then
+  SCRIPT="$(fw_script verify_local_stack.sh 2>/dev/null || true)"
+fi
+[ -n "$SCRIPT" ] && [ -x "$SCRIPT" ] || exit 0
 
 # Only the repo that OWNS the compose stack has containers worth checking.
 [ -f "$ROOT/docker-compose.yml" ] || exit 0

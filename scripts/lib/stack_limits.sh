@@ -18,6 +18,10 @@
 #   Shared awk lookup for all three resolvers below. <column> is the 1-based
 #   field (2=gateway mem, 3=ceiling MB, 4=restart mode). Exact host row wins;
 #   the `*` row is the default; absent map/row/column → <hard-default>.
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 _stack_limits_field() {
     local col="$1" def="$2" map="${3:-}" host="${4:-}" v=""
     [ -n "$map" ]  || map="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/config/stack_limits.txt"
@@ -96,6 +100,6 @@ _role_profile_value() {
     command -v fleet_has_role >/dev/null 2>&1 || return 0
     rf="${FLEET_ROLE_FILE:-}"
     [ "$h" = "$me" ] || rf=/dev/null
-    FLEET_HOST="$h" FLEET_ROLE_FILE="${rf:-${MYAI_HOME:-$HOME/.myai}/role}" fleet_has_role || return 0
-    FLEET_HOST="$h" FLEET_ROLE_FILE="${rf:-${MYAI_HOME:-$HOME/.myai}/role}" fleet_profile_get "$key"
+    FLEET_HOST="$h" FLEET_ROLE_FILE="${rf:-$(myai_state_home)/role}" fleet_has_role || return 0
+    FLEET_HOST="$h" FLEET_ROLE_FILE="${rf:-$(myai_state_home)/role}" fleet_profile_get "$key"
 }

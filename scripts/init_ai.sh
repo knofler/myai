@@ -2,11 +2,32 @@
 set -e
 
 # AI Management Framework - Project Initializer
-# Usage: ./scripts/init_ai.sh <target_directory>
+# Usage: ./scripts/init_ai.sh <target_directory> [--no-commit] [--preserve] [--notes-ignored]
 #
 # Copies framework files from this flat repo into $TARGET/AI/ structure.
+#
+#   --no-commit      populate the files but never `git add`/`git commit`
+#   --preserve       keep an existing CLAUDE.md / .gitignore / .dockerignore /
+#                    .env.example instead of overwriting it with the master copy
+#   --notes-ignored  treat the target as AI_RULES §22 guarded even when it has
+#                    no public origin yet (a blueprint about to go public)
+#
+# A PUBLIC / guarded-org / unknown-visibility repo (scripts/lib/ai_notes.sh)
+# is §22-guarded automatically: implies --preserve and --no-commit, and the §22
+# ignore block is appended to .gitignore, so AI/ lands on disk but is ignored and
+# never committed. Ship the .gitignore + CLAUDE.md change as a chore PR to test.
 
-TARGET_DIR=$1
+TARGET_DIR="" NO_COMMIT=0 PRESERVE=0 NOTES_IGNORED=0
+for _a in "$@"; do
+    case "$_a" in
+        --no-commit) NO_COMMIT=1 ;;
+        --preserve) PRESERVE=1 ;;
+        --notes-ignored) NOTES_IGNORED=1 ;;
+        -*) echo "Error: unknown flag $_a" >&2; exit 2 ;;
+        *) [ -z "$TARGET_DIR" ] || { echo "Error: one target directory at a time" >&2; exit 2; }
+           TARGET_DIR="$_a" ;;
+    esac
+done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # TRACKING_FILE override (same as update_all.sh): tests point it at a sandbox
@@ -156,12 +177,18 @@ for script in remote.sh telegram-setup.sh rotate_state.sh local-ci.sh yolo.sh ba
     chmod +x "$TARGET_DIR/AI/scripts/$script" || true
   fi
 done
-# local-ci.sh sources lib/ci_check_map.sh — without it every freshly scaffolded
-# repo's `./AI/scripts/local-ci.sh` fails at the first line (found via task-1944ac8e).
+# The propagated scripts source libs (local-ci.sh → ci_check_map.sh,
+# local_ci_runner.sh, …; found via task-1944ac8e). Copy every lib in
+# update_all.sh's FRAMEWORK_LIBS — the one manifest — so a fresh scaffold
+# matches what the fleet sweep keeps current.
 mkdir -p "$TARGET_DIR/AI/scripts/lib"
-if [ -f "$REPO_DIR/scripts/lib/ci_check_map.sh" ]; then
-  cp -v "$REPO_DIR/scripts/lib/ci_check_map.sh" "$TARGET_DIR/AI/scripts/lib/"
-fi
+_fw_libs="$(grep -E '^FRAMEWORK_LIBS=\(' "$REPO_DIR/scripts/update_all.sh" 2>/dev/null | head -1)"
+_fw_libs="${_fw_libs#FRAMEWORK_LIBS=(}"; _fw_libs="${_fw_libs%)}"
+for _lib in ${_fw_libs:-ci_check_map.sh}; do
+  if [ -f "$REPO_DIR/scripts/lib/$_lib" ]; then
+    cp -v "$REPO_DIR/scripts/lib/$_lib" "$TARGET_DIR/AI/scripts/lib/"
+  fi
+done
 
 # ── Install zero-prompt policy + safety hooks at repo root ──────────────
 # The framework's zero-prompt policy (auto defaultMode — bypass is org-gated since 2026-09-03 — + 136-pattern
@@ -175,8 +202,8 @@ fi
 #
 # Path rewrite: in master, helper scripts live at ./scripts/; in a scaffolded
 # repo they live at ./AI/scripts/. Rewrite the notify-telegram.sh hook command
-# so it resolves in the managed-repo layout. (The ./hooks/* commands resolve
-# as-is because we copy hooks/ to the repo root.)
+# so it resolves in the managed-repo layout. (The hook commands are anchored at
+# "$CLAUDE_PROJECT_DIR" and resolve because we copy hooks/ to the repo root.)
 mkdir -p "$TARGET_DIR/.claude"
 if [ -d "$REPO_DIR/hooks" ]; then
   mkdir -p "$TARGET_DIR/hooks"
@@ -194,7 +221,8 @@ fi
 # up-to-date repo is a clean no-op.
 if [ -f "$REPO_DIR/.claude/settings.json" ]; then
   _settings_tmp=$(mktemp)
-  sed 's|"./scripts/notify-telegram.sh|"./AI/scripts/notify-telegram.sh|g' \
+  sed -e 's|"./scripts/notify-telegram.sh|"./AI/scripts/notify-telegram.sh|g' \
+      -e 's|\\"/scripts/notify-telegram.sh|\\"/AI/scripts/notify-telegram.sh|g' \
     "$REPO_DIR/.claude/settings.json" > "$_settings_tmp"
   merge_json "$TARGET_DIR/.claude/settings.json" "$_settings_tmp" "settings.json"
   rm -f "$_settings_tmp"
@@ -216,16 +244,47 @@ fi
 # scripts/lib/mcp_config.sh so scaffold and fleet-sync can't drift apart.
 sync_mcp_config "$TARGET_DIR"
 
+# AI_RULES §22: a public / guarded-org / unknown repo must ignore and never
+# commit the AI notes. Classify before anything below writes .gitignore.
+# shellcheck source=lib/ai_notes.sh
+. "$REPO_DIR/scripts/lib/ai_notes.sh"
+GUARDED=0
+if [ "$NOTES_IGNORED" = 1 ]; then
+    GUARDED=1
+elif ai_notes_class_is_guarded "$(ai_notes_repo_class "$TARGET_DIR")"; then
+    GUARDED=1
+fi
+if [ "$GUARDED" = 1 ]; then
+    PRESERVE=1; NO_COMMIT=1
+    echo "§22 guarded repo: keeping its own files, AI/ stays ignored, nothing committed"
+fi
+
+# copy_std <src> <dest> — the master's copy, unless --preserve and dest exists.
+copy_std() {
+    if [ "$PRESERVE" = 1 ] && [ -e "$2" ]; then
+        echo "Kept existing $(basename "$2") (--preserve)"
+        return 0
+    fi
+    cp -v "$1" "$2" 2>/dev/null || true
+}
+
 # Copy CLAUDE_TEMPLATE.md as the project's root CLAUDE.md
-cp -v "$REPO_DIR/templates/CLAUDE_TEMPLATE.md" "$TARGET_DIR/CLAUDE.md"
+copy_std "$REPO_DIR/templates/CLAUDE_TEMPLATE.md" "$TARGET_DIR/CLAUDE.md"
 
 # Generate instruction files for all AI agents (Gemini, Copilot)
 "$REPO_DIR/scripts/introduce_agent.sh" all "$TARGET_DIR"
 
 # Copy standard project files
-cp -v "$REPO_DIR/.gitignore" "$TARGET_DIR/" 2>/dev/null || true
-cp -v "$REPO_DIR/.dockerignore" "$TARGET_DIR/" 2>/dev/null || true
-cp -v "$REPO_DIR/.env.example" "$TARGET_DIR/" 2>/dev/null || true
+copy_std "$REPO_DIR/.gitignore" "$TARGET_DIR/.gitignore"
+copy_std "$REPO_DIR/.dockerignore" "$TARGET_DIR/.dockerignore"
+copy_std "$REPO_DIR/.env.example" "$TARGET_DIR/.env.example"
+
+# §22: append the ignore block when any AI-notes path is not ignored yet.
+if [ "$GUARDED" = 1 ] && [ -n "$(ai_notes_missing_ignores "$TARGET_DIR")" ]; then
+    if [ -s "$TARGET_DIR/.gitignore" ]; then printf '\n' >> "$TARGET_DIR/.gitignore"; fi
+    ai_notes_ignore_lines >> "$TARGET_DIR/.gitignore"
+    echo "Appended the AI_RULES §22 ignore block to .gitignore"
+fi
 
 echo "-----------------------------------------------"
 echo "AI Management files copied to: $TARGET_DIR"
@@ -239,7 +298,13 @@ echo "Agent definitions at: $TARGET_DIR/AI/agents/"
 
 # Add to managed repos tracking file if not already present
 ABS_TARGET_DIR=$(cd "$TARGET_DIR" && pwd)
-if ! grep -qx "$ABS_TARGET_DIR" "$TRACKING_FILE" 2>/dev/null; then
+# The roster writes home paths as ~/… with optional trailing comments — match
+# that spelling too, or a re-init of a listed repo appends a duplicate line.
+TILDE_TARGET_DIR="$ABS_TARGET_DIR"
+# shellcheck disable=SC2088  # a literal ~ is the roster's spelling
+case "$ABS_TARGET_DIR" in "$HOME"/*) TILDE_TARGET_DIR="~/${ABS_TARGET_DIR#"$HOME"/}" ;; esac
+if ! sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' "$TRACKING_FILE" 2>/dev/null \
+        | grep -qxF -e "$ABS_TARGET_DIR" -e "$TILDE_TARGET_DIR"; then
     echo "$ABS_TARGET_DIR" >> "$TRACKING_FILE"
     echo "Added $ABS_TARGET_DIR to $TRACKING_FILE"
 fi
@@ -269,6 +334,13 @@ git config user.name  >/dev/null 2>&1 || git config user.name  "AI Management In
 # Add and commit the management files. Tolerant of a no-op re-init: on a repeat
 # `init` with no framework changes there is nothing staged, and `git commit` would
 # exit non-zero under `set -e` and abort the run — so guard on a dirty index.
+if [ "$NO_COMMIT" = 1 ]; then
+    if [ "$GUARDED" = 1 ]; then
+        echo "Not committing (§22 guarded). Ship .gitignore + CLAUDE.md as a chore PR to test; AI/ stays local."
+    else
+        echo "Not committing (--no-commit)."
+    fi
+else
 git add AI/ CLAUDE.md
 git add .gitignore .dockerignore .env.example 2>/dev/null || true
 git add .claude/settings.json hooks/ .githooks/ .mcp.json 2>/dev/null || true
@@ -276,6 +348,7 @@ if git diff --cached --quiet 2>/dev/null; then
     echo "Re-init: AI framework already up to date — nothing new to commit."
 else
     git commit -m "chore: initialize AI Management Framework with 13 specialist agents and 59 skills"
+fi
 fi
 
 echo "-----------------------------------------------"

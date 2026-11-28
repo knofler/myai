@@ -114,9 +114,14 @@ new_app
 notifications_history
 notifications_send
 notifications_test
+operator_notify
 pattern_analyze
 perf_stats
 plan_delete
+plan_doc_get
+plan_doc_list
+plan_doc_sync
+plan_doc_upsert
 plan_list
 plan_restore
 plan_set
@@ -193,3 +198,7 @@ triage_prs
 usage_summary
 user_savings
 worker_lane_status
+workstream_get
+workstream_list
+workstream_touch
+workstream_upsert

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callGateway } from '@/lib/gateway';
+import { macOnlyResponse } from '@/lib/hosted';
 
 // Federated brain search — proxies to the gateway `brain_search` MCP tool,
 // which unions the git-brain atoms (every repo namespace, not readable from
@@ -45,7 +46,7 @@ export async function POST(req: NextRequest) {
   });
 
   if (!result) {
-    return NextResponse.json({ error: 'gateway unreachable' }, { status: 502 });
+    return macOnlyResponse('Brain search');
   }
   return NextResponse.json(result);
 }

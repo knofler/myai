@@ -15,6 +15,10 @@ export interface BrainAtomMeta {
   host: string;
   written: string;
   sha8: string;
+  /** From the atom (gateway brain_explore); absent from older gateways and the git-remote fallback. */
+  topic?: string;
+  title?: string;
+  excerpt?: string;
   code?: { repo?: string; branch?: string; sha?: string; commits: string[] };
 }
 

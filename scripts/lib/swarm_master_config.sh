@@ -24,6 +24,17 @@
 
 # shellcheck disable=SC2034  # SMC_* are read by callers
 SMC_HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=/dev/null
+if [ -f "$SMC_HERE/operator_names.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$SMC_HERE/operator_names.sh"
+else
+  # Fallback when the lib is absent (older managed repo, partial fixture):
+  # env only, same defaults as scripts/lib/operator_names.sh.
+  opn_doorway() { printf '%s\n' "${MYAI_DOORWAY_LANE:-doorway}"; }
+  opn_decider_fallback() { printf '%s\n' "${SWARM_DECIDER_LANE:-$(opn_doorway)}"; }
+  opn_budget_sh() { [ -z "${DOORWAY_BUDGET_SH:-}" ] || printf '%s\n' "$DOORWAY_BUDGET_SH"; }
+fi
 
 smc_host() { hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || true; }
 smc_dir()  { printf '%s' "${SWARM_DIR:-$HOME/.myai/swarm}"; }
@@ -183,11 +194,40 @@ smc_master_address() {
 # smc_worker_reminder → the WORKER rule text (operator rule 2026-10-22, brain
 # atom 9e22a437: workers never task the operator) on stdout; rc 1 when it does
 # not apply: no active swarm, a runner fire, or THIS session is the master
-# (the configured one, or with no config the recorded coordinator).
+# (the configured one, or with no config the recorded coordinator), or THIS
+# session is the decider lane (Option B 2026-11-20: master.<host> decider=, else
+# the doorway lane — it decides for the swarm, it is never a worker). The decider
+# gets the MASTER (decider) text instead (operator 2026-11-21, mail-8385f4a7):
+# myai-mail only carries the mail; the decider (personal since 2026-11-23) is the master.
 smc_worker_reminder() {
-  local addr master agent
+  local text dec self=""
+  text="$(_smc_worker_text)" || return 1
+  printf '%s\n' "$text"
+  # Backup doorway (personal mail-d69da396, 2026-11-25): a lane's kind=result
+  # that lands on the doorway lane by replyTo was put to the operator in chat.
+  # When the doorway is not the decider it forwards, never asks.
+  local door; door="$(opn_doorway)"
+  dec="$(smc_get decider)"; [ -n "$dec" ] || dec="$(opn_decider_fallback)"
+  command -v session_profile >/dev/null 2>&1 && self="$(session_profile)"
+  if [ "$self" = "$door" ] && [ "$dec" != "$door" ]; then
+    printf 'You are the backup doorway. When a lane'"'"'s result or question reaches you, forward it to %s/%s with mail_send kind=request. Forwarding is not replying. Then stop. Never ask the operator to choose. When you send a lane a request, tell it to send results to %s/%s, not to you.\n' \
+      "$(smc_host)" "$dec" "$(smc_host)" "$dec"
+  fi
+  return 0
+}
+
+_smc_worker_text() {
+  local addr master agent dec self=""
   [ "${MYAI_RUNNER_FIRE:-0}" = 1 ] && return 1
   smc_swarm_active || return 1
+  dec="$(smc_get decider)"; [ -n "$dec" ] || dec="$(opn_decider_fallback)"
+  command -v session_profile >/dev/null 2>&1 && self="$(session_profile)"
+  if [ -n "$self" ] && [ "$self" = "$dec" ]; then
+    local h heavy; h="$(smc_host)"; heavy="$(smc_get heavy)"; heavy="${heavy:-${SWARM_HEAVY_LANE:-tech}}"
+    printf 'You are the swarm MASTER (decider) for %s. You hold the swarm-coordinator lease (a token-free hold-loop renews it); the myai-mail container only carries the mail (mail-router lease) and has no authority. You talk to the operator, decide, and send instructions with mail_send kind=request to %s/%s, personal and agy.%s\n' \
+      "$h" "$h" "$heavy" "$([ "$dec" = "$(opn_doorway)" ] && printf ' Never run a mail watcher.' || printf ' Lanes merge their own green PRs into test; main stays operator-only. You may run the mail watcher; keep wakes batched (weekly limit). The operator reaches you by Remote Control; never route through the doorway lane.')"
+    return 0
+  fi
   if smc_exists; then
     smc_is_master_session && return 1
   elif command -v session_is_coordinator >/dev/null 2>&1 && session_is_coordinator; then
@@ -198,6 +238,19 @@ smc_worker_reminder() {
   else
     master="$(smc_host)/coordinator"; agent="unknown agent"
   fi
+  # Option B display (operator 2026-11-21): a daemon master lane (myai-mail)
+  # is COMMS — the master named to workers is the decider; mail still goes to
+  # the router's address, which routes it on.
+  case " ${SWARM_DAEMON_LANES:-mail} " in *" ${agent:-?} "*)
+    printf 'You are a WORKER in the %s swarm. The swarm master is %s/%s (decider); myai-%s is only the carrier: it carries the mail, with no authority. Never ask the operator to do or decide anything, and do not end replies with questions or to-dos for the operator. Send questions, blockers, offers and next steps with mail_send kind=request (to: %s), then carry on with whatever you are not blocked on; send results with kind=result. Both reach %s through the mail container. Only the master talks to the operator.\n' \
+      "$(smc_host)" "$(smc_host)" "$dec" "$agent" "$master" "$dec"
+    return 0 ;;
+  esac
+  case "$master" in */"$dec")
+    printf 'You are a WORKER in the %s swarm. The swarm master is %s (decider); myai-mail is only the carrier: it carries the mail, with no authority. Never ask the operator to do or decide anything, and do not end replies with questions or to-dos for the operator. Send questions, blockers, offers and next steps to the master with mail_send kind=request (to: %s), then carry on with whatever you are not blocked on; send results with kind=result. Only the master talks to the operator.\n' \
+      "$(smc_host)" "$master" "$master"
+    return 0 ;;
+  esac
   printf 'You are a WORKER in the %s swarm. The swarm master is %s (%s). Never ask the operator to do or decide anything, and do not end replies with questions or to-dos for the operator. Send questions, blockers, offers and next steps to the master with mail_send kind=request (to: %s), then carry on with whatever you are not blocked on; send results with kind=result. Only the master talks to the operator.\n' \
     "$(smc_host)" "$master" "$agent" "$master"
 }

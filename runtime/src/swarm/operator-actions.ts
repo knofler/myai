@@ -156,24 +156,26 @@ export async function runSwarmAction(
   args: Record<string, unknown>,
   actor: AuditActor,
   deps: SwarmActionDeps = realDeps(),
+  /** Extra audit detail set by the CALLER, never by args — the relay passes {via:'relay', requestId}. */
+  meta: Record<string, unknown> = {},
 ): Promise<SwarmActionResult> {
   const verb = str(args.verb, 40);
   const operator = str(args.operator, 80) || 'operator';
   if (!(SWARM_ACTION_VERBS as readonly string[]).includes(verb)) {
     const error = `verb must be one of ${SWARM_ACTION_VERBS.join(', ')}`;
-    deps.audit({ tenantId, actor, action: 'swarm.action', detail: { verb, operator, outcome: 'invalid', error } });
+    deps.audit({ tenantId, actor, action: 'swarm.action', detail: { verb, operator, outcome: 'invalid', error, ...meta } });
     return { ok: false, verb, error, code: 'INVALID' };
   }
   const v = verb as SwarmActionVerb;
   try {
     const { target, result, detail } = await run(tenantId, v, args, operator, deps);
-    deps.audit({ tenantId, actor, action: 'swarm.action', target, detail: { verb: v, operator, outcome: 'done', ...detail } });
+    deps.audit({ tenantId, actor, action: 'swarm.action', target, detail: { verb: v, operator, outcome: 'done', ...detail, ...meta } });
     return { ok: true, verb: v, target, result };
   } catch (err) {
     const code = err instanceof Refusal ? err.code : 'FAILED';
     const error = err instanceof Error ? err.message : String(err);
     const target = str(args.key ?? args.to ?? args.messageId ?? args.swarmId, 400) || undefined;
-    deps.audit({ tenantId, actor, action: 'swarm.action', target, detail: { verb: v, operator, outcome: code.toLowerCase(), error } });
+    deps.audit({ tenantId, actor, action: 'swarm.action', target, detail: { verb: v, operator, outcome: code.toLowerCase(), error, ...meta } });
     return { ok: false, verb: v, target, error, code };
   }
 }

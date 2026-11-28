@@ -10,6 +10,7 @@ import { NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
 import { GATEWAY_HTTP_URL, gatewayHeaders } from '@/lib/gateway';
 import { parseHookPatch } from '@/lib/hook-toggle';
+import { macOnlyResponse } from '@/lib/hosted';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -50,6 +51,6 @@ export async function PATCH(req: Request) {
     return NextResponse.json(data ?? { ok: true, ...patch });
   } catch (err) {
     console.error('[api/hooks] PATCH failed:', err);
-    return NextResponse.json({ error: 'gateway unreachable' }, { status: 502 });
+    return macOnlyResponse('Turning hooks on and off');
   }
 }

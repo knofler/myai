@@ -35,7 +35,22 @@ When executing ANY keyword (`ship it`, `make prod`, `make preview`, `agent mode`
 | ... | ... | ... | ... |
 ```
 
-Status values: `Done`, `Skipped` (with reason), `Failed` (with error).
+Status values: 🟩 `DONE`, ⬜ `SKIPPED` (with reason), 🟥 `FAILED` (with error) — from the status-tag set below.
+
+### Status tags — one vocabulary for every agent (operator directive 2026-10-29)
+
+Every agent (Claude, Antigravity, Codex, Gemini, Cursor, …) marks status in chat, summary tables, mail and handoffs with these tags — tag first, then a few words. Squares, never circles: circles are the tool identity dots.
+
+| Tag | Meaning |
+|-----|---------|
+| 🟩 **DONE** | Finished and verified |
+| 🟨 **IN PROGRESS** | Being worked on now |
+| 🟦 **WAITING ON YOU** | Needs the operator's decision or action |
+| 🟧 **WARN** | Works, but something needs attention |
+| 🟥 **FAILED** / **BLOCKED** | Broken, or cannot proceed (say why) |
+| ⬜ **SKIPPED** / **QUEUED** | Not run (say why) or not started |
+
+Chat is markdown, so true background colours are impossible there; the coloured square is the background. Hook/script banners (ANSI) may use real backgrounds in the same colours.
 
 This protocol is **mandatory** — never skip the announcement, per-step reporting, or summary table.
 

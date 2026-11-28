@@ -237,6 +237,7 @@ mode_flag=""
 #     runner.conf is per-USER (~/.myai or $MYAI_USER_DIR), never under the brain
 #     home / MYAI_HOME, which can be the framework checkout.
 [ -f "$HERE/lib/runner_profile_detect.sh" ] && { bash "$HERE/lib/runner_profile_detect.sh" $mode_flag >&2 || true; }
+cc_rc=0; [ -f "$HERE/converge_context_caps.sh" ] && { bash "$HERE/converge_context_caps.sh" --quiet $mode_flag >&2; cc_rc=$?; }   # compaction caps → each profile's settings.json env (config/context_caps.conf); --check pending = 20
 
 # ── phase 2b: per-device swarm master (G6) — output to stderr under --json so
 #    stdout stays one JSON object. --check: a pending one makes the run exit 20.
@@ -250,6 +251,29 @@ if [ -f "$HERE/swarm_master_set.sh" ]; then
     sm_rc=$?
     say "$sm_out"
   fi
+fi
+
+# ── phase 2c: swarm roles from git (config/swarm_roles.txt, operator 2026-11-20)
+#    rewrite master.<host> to the host's roles line (master=<doorway> · decider=<doorway>
+#    · heavy=tech · comms=mail). --check: pending → exit 20, like 2b. No line for this host → no-op.
+if [ "$sm_rc" = 0 ] && [ -f "$HERE/swarm_roles_converge.sh" ]; then
+  if [ "$JSON" = "1" ]; then
+    SWARM_DIR="${SWARM_DIR:-$HOME_DIR/swarm}" bash "$HERE/swarm_roles_converge.sh" $mode_flag >&2
+    sm_rc=$?
+  else
+    sr_out="$(SWARM_DIR="${SWARM_DIR:-$HOME_DIR/swarm}" bash "$HERE/swarm_roles_converge.sh" $mode_flag 2>&1)"
+    sm_rc=$?
+    say "$sr_out"
+  fi
+fi
+
+# ── phase 2d: operator names (config/operator_defaults.conf, not shipped) →
+#    $HOME_DIR/operator_defaults.conf, so packaged hooks see the same doorway
+#    lane and AI-notes guarded owners as the checkout. --check: pending → 20.
+if [ "$sm_rc" = 0 ] && [ -f "$HERE/operator_defaults_converge.sh" ]; then
+  od_out="$(OPN_DEST_DIR="$HOME_DIR" bash "$HERE/operator_defaults_converge.sh" $mode_flag 2>&1)"
+  sm_rc=$?
+  if [ "$JSON" = "1" ]; then printf '%s\n' "$od_out" >&2; else say "$od_out"; fi
 fi
 
 set -- "$MIGRATOR" --home "$HOME_DIR" ${BRAIN:+--brain "$BRAIN"} $mode_flag
@@ -268,6 +292,7 @@ fi
 if [ "$rc" = 0 ] && [ "$sm_rc" != 0 ]; then
   if [ "$sm_rc" = 20 ]; then rc=20; else rc=1; fi
 fi
+[ "$rc" = 0 ] && [ "$cc_rc" = 20 ] && rc=20   # context caps pending under --check (other failures only warn: a bad profile settings.json must not fail the upgrade)
 
 # ── post-check: the brain must still hold everything it held before ───────────
 if [ -n "$SNAP" ]; then

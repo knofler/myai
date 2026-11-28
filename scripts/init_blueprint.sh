@@ -129,6 +129,12 @@ if [[ "$MODE" == "local" ]]; then
   # Copy everything incl. dotfiles (.github, .env.example, .gitignore, …).
   # `cp -a "$BLUEPRINT_DIR/." "$TARGET/"` preserves the dot-prefixed entries.
   cp -a "$BLUEPRINT_DIR/." "$TARGET/"
+  # "Give it a brain" ships with every new app (templates/brain: BYO AI key + model).
+  if [[ -d "$AI_ROOT/templates/brain" ]]; then
+    for _d in app components tests; do
+      [[ -d "$AI_ROOT/templates/brain/$_d" ]] && cp -a "$AI_ROOT/templates/brain/$_d/." "$TARGET/$_d/"
+    done
+  fi
   chmod +x "$TARGET/dev" 2>/dev/null || true
 elif [[ "$MODE" == "template" ]]; then
   echo "→ gh repo create --template ${TEMPLATE_REPO} → ${GH_SLUG}…"
@@ -285,6 +291,15 @@ if [[ -n "$DO_VERCEL" ]]; then
     vercel deploy --yes --prod=false ${VERCEL_SCOPE_ARGS[@]+"${VERCEL_SCOPE_ARGS[@]}"} \
       --build-env MONGODB_URI=mongodb://stub \
       --build-env "NEXT_PUBLIC_SENTRY_DSN=${MASTER_SENTRY_DSN}" 2>&1 | tail -5
+    # Connect GitHub + production branch = main (incident 2026-11-24: CLI-only
+    # setup left plank with productionBranch=test). Verified, not assumed.
+    if [[ -n "$GH_SLUG" ]]; then
+      # shellcheck source=scripts/lib/vercel_git.sh
+      source "$AI_ROOT/scripts/lib/vercel_git.sh"
+      vercel_git_ensure "$TARGET" "$GH_SLUG" || echo "⚠ Vercel Git link NOT verified — merges to main will not auto-deploy prod until fixed"
+    else
+      echo "⚠ --vercel without --gh-create: no GitHub repo to connect; run scripts/lib/vercel_git.sh vercel_git_ensure later"
+    fi
     if [[ -n "$MASTER_SENTRY_DSN" ]]; then
       echo "→ Sentry DSN baked into this deploy. For persistence across future"
       echo "  deploys, add this repo to scripts/setup_sentry.sh PERSONAL_REPOS"

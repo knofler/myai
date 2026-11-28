@@ -10,6 +10,7 @@
 
 import { connectDB, Task, PlanDay, Schedule, Session, BudgetUsage, ContinuityMetric, ActivationEvent } from '@/lib/db';
 import { callGateway } from '@/lib/gateway';
+import { MAC_ONLY_SHORT } from '@/lib/mac-only';
 import { fmtUsd } from '@/lib/format';
 import { getActiveTenant, tenantFilter } from '@/lib/tenant';
 import { StatCard, Card, EmptyState } from '@/components/ui/card';
@@ -913,7 +914,7 @@ export default async function AnalyticsPage() {
       <div className="mt-8 grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card
           title="Gateway performance — hot-path latency"
-          meta={perf ? `${perf.overall.count} calls · p95 ${perf.overall.p95Ms}ms · ${perf.overall.slow} slow` : 'gateway unreachable'}
+          meta={perf ? `${perf.overall.count} calls · p95 ${perf.overall.p95Ms}ms · ${perf.overall.slow} slow` : MAC_ONLY_SHORT}
           accent="blue"
         >
           <div className="p-5">
@@ -948,7 +949,7 @@ export default async function AnalyticsPage() {
 
         <Card
           title="Slow-query log"
-          meta={perf ? `≥ ${slowThreshold}ms · ${slowQueries.length} recent` : 'gateway unreachable'}
+          meta={perf ? `≥ ${slowThreshold}ms · ${slowQueries.length} recent` : MAC_ONLY_SHORT}
           accent="amber"
         >
           <div className="p-5">

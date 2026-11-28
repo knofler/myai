@@ -14,7 +14,11 @@ export interface NavV2Link {
   href: string;
   label: string;
   icon: string;
+  /** Settings only: the side-menu group (Setup / Account / Business). */
+  menu?: SettingsMenuGroup;
 }
+
+export type SettingsMenuGroup = 'Setup' | 'Account' | 'Business';
 
 export interface NavV2Group {
   id: string;
@@ -53,6 +57,9 @@ export const NAV_V2_GROUPS: NavV2Group[] = [
     icon: '▶',
     links: [
       { href: '/work', label: 'Queue', icon: '▶' },
+      // Plans (operator 2026-10-28). Kept as one link so it can move to its own
+      // section (Today · Plans · Swarm · Brain · Settings) in one edit.
+      { href: '/plans', label: 'Plans', icon: '◇' },
       { href: '/projects', label: 'Projects', icon: '▤' },
       { href: '/apps', label: 'Apps', icon: '⊞' },
     ],
@@ -76,22 +83,23 @@ export const NAV_V2_GROUPS: NavV2Group[] = [
     id: 'settings',
     label: 'Settings',
     icon: '⚙',
+    // Settings is one page with a side menu (redesign phase 6): it lands on
+    // Connections, and every page below renders inside SettingsMenu
+    // (components/settings/settings-menu.tsx), grouped by `menu`.
     links: [
-      // Setup
-      { href: '/system', label: 'System', icon: '⚙' },
-      { href: '/connectors', label: 'Connections', icon: '⇄' },
-      { href: '/api-keys', label: 'API keys', icon: '⚿' },
-      // Account
-      { href: '/2fa', label: 'Two-factor', icon: '⛨' },
-      { href: '/audit', label: 'Audit log', icon: '≡' },
-      { href: '/billing', label: 'Billing', icon: '$' },
+      { href: '/settings', label: 'Connections', icon: '⇄', menu: 'Setup' },
+      { href: '/system', label: 'System & runners', icon: '⚙', menu: 'Setup' },
+      { href: '/api-keys', label: 'API keys', icon: '⚿', menu: 'Setup' },
+      { href: '/2fa', label: 'Sign-in & two-factor', icon: '⛨', menu: 'Account' },
+      { href: '/audit', label: 'Audit log', icon: '≡', menu: 'Account' },
+      { href: '/billing', label: 'Billing', icon: '$', menu: 'Account' },
       // Business — Marketplace (the revenue product) lives here, not in the bar.
-      { href: '/marketplace', label: 'Marketplace', icon: '⬡' },
-      { href: '/revenue', label: 'Revenue', icon: '£' },
-      { href: '/referrals', label: 'Referrals', icon: '↗' },
-      { href: '/savings', label: 'Tokens saved', icon: '✦' },
-      { href: '/velocity', label: 'Velocity', icon: '»' },
-      { href: '/analytics', label: 'Analytics', icon: '◑' },
+      { href: '/marketplace', label: 'Marketplace', icon: '⬡', menu: 'Business' },
+      { href: '/revenue', label: 'Revenue', icon: '£', menu: 'Business' },
+      { href: '/referrals', label: 'Referrals', icon: '↗', menu: 'Business' },
+      { href: '/savings', label: 'Tokens saved', icon: '✦', menu: 'Business' },
+      { href: '/velocity', label: 'Velocity', icon: '»', menu: 'Business' },
+      { href: '/analytics', label: 'Analytics', icon: '◑', menu: 'Business' },
       // /documentation permanently 307-redirects to /showcase (a full-bleed
       // public surface with no AppShellV2 chrome), so linking it from the
       // operator nav is a one-way door on mobile (same as /developers and
@@ -151,7 +159,7 @@ export const GLOBAL_ACTIONS: readonly GlobalAction[] = [
   { label: 'Research something', hint: 'Explore what your AI has learned', icon: '⌕', href: '/brain' },
   { label: 'Build an app or feature', hint: 'Scaffold it and queue the build', icon: '⊞', href: '/apps/new' },
   { label: 'Add a memory', hint: 'Tell myAI something to remember', icon: '∞', href: '/memory' },
-  { label: 'Connect a tool', hint: 'Plug in a new service', icon: '⧉', href: '/connectors' },
+  { label: 'Connect a tool', hint: 'Plug in a new service', icon: '⧉', href: '/settings' },
 ];
 
 /** Window event any surface can dispatch to open the global action sheet. */
@@ -233,6 +241,15 @@ export function sectionLinksForPathname(pathname: string): NavV2Link[] {
 
 export function isActive(pathname: string, href: string): boolean {
   return href === '/' ? pathname === '/' : pathname.startsWith(href);
+}
+
+/** Settings' side menu: its links in Setup → Account → Business order. */
+export function settingsMenu(): { group: SettingsMenuGroup; links: NavV2Link[] }[] {
+  const links = NAV_V2_GROUPS.find((g) => g.id === 'settings')?.links ?? [];
+  return (['Setup', 'Account', 'Business'] as const).map((group) => ({
+    group,
+    links: links.filter((l) => l.menu === group),
+  }));
 }
 
 /** Which group (if any) owns the active route. */

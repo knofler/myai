@@ -52,7 +52,17 @@ if [[ "$CMD" == *"git commit"* ]]; then
   # managed AI/ layouts). Inline copies below are the fallback for repos where
   # the lib hasn't propagated yet — keep them in sync with the lib.
   HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
-  . "$HOOK_DIR/../../scripts/lib/secret_patterns.sh" 2>/dev/null || true
+  _FW_RES="${MYAI_LIB_DIR:-$HOOK_DIR/../../scripts/lib}/framework_resolve.sh"
+  # shellcheck source=/dev/null
+  [ -f "$_FW_RES" ] && . "$_FW_RES"
+  _SP_LIB=""
+  if command -v fw_lib >/dev/null 2>&1; then
+    _SP_LIB="$(fw_lib secret_patterns.sh 2>/dev/null || true)"
+  elif [ -f "$HOOK_DIR/../../scripts/lib/secret_patterns.sh" ]; then
+    _SP_LIB="$HOOK_DIR/../../scripts/lib/secret_patterns.sh"
+  fi
+  # shellcheck source=/dev/null
+  [ -n "$_SP_LIB" ] && . "$_SP_LIB" 2>/dev/null || true
   PAT_AWS='AKIA[A-Z0-9]{16}'
   PAT_OPENAI='sk-[a-zA-Z0-9]{48}'
   PAT_GH='ghp_[a-zA-Z0-9]{36}'

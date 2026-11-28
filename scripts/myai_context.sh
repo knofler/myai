@@ -49,6 +49,10 @@
 # Env: GATEWAY_URL (default http://localhost:3100), GATEWAY_LOCAL_TOKEN (auto),
 #      MYAI_HOME (~/.myai), MYAI_BRAIN_DIR / brain.path pointer.
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 CONTEXT_BUNDLE_KIND="myai-context-bundle"
 CONTEXT_BUNDLE_VERSION=1
@@ -64,7 +68,7 @@ SECRET_LIB_OK=1
 # brain dir/home resolution (shared lib; inline fallback keeps a partial checkout working)
 # shellcheck source=lib/brain.sh
 if ! . "$HERE/lib/brain.sh" 2>/dev/null; then
-  brain_home() { printf '%s\n' "${MYAI_HOME:-$HOME/.myai}"; }
+  brain_home() { printf '%s\n' "$(myai_state_home)"; }
   brain_dir() {
     if [ -n "${MYAI_BRAIN_DIR:-}" ]; then printf '%s\n' "$MYAI_BRAIN_DIR"; return 0; fi
     local ptr; ptr="$(brain_home)/brain.path"

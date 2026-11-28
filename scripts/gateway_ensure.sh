@@ -1,4 +1,8 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 # gateway_ensure.sh — keep the RUNNING gateway equal to the BUILT source, so
 # "the gateway is up" also means "the gateway is current". Zero model tokens.
@@ -48,7 +52,7 @@ while [ $# -gt 0 ]; do
 done
 say() { [ "$QUIET" = 1 ] || printf '%s\n' "$*" >&2; }
 
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 LOGDIR="$MYAI_HOME/logs"; mkdir -p "$LOGDIR" 2>/dev/null
 LOG="$LOGDIR/gateway-rebuild.log"
 LOCK="$MYAI_HOME/.gateway-rebuild.lock"

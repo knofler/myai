@@ -118,6 +118,10 @@ export interface GatewayConfig {
     /** Local-mirror URI used when failover fires. Defaults to the compose
      *  local mongo (`mongo` service host) when unset. */
     failoverUri?: string;
+    /** Collections still writable (and journalled for replay) while failover
+     *  is active. Defaults to DEFAULT_FAILOVER_WRITABLE (config.ts);
+     *  MYAI_DB_FAILOVER_WRITABLE adds names, `none` makes it fully read-only. */
+    failoverWritable?: string[];
   };
   aiRoot: string;
   sessions: {

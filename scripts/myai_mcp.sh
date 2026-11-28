@@ -68,7 +68,7 @@ Usage: myai mcp <subcommand> [args]
   add <name>... [--repo <dir>] [--dry-run]
                                         Add opt-in servers (templates/mcp-optional.json:
                                         shadcn-ui, playwright, dropbox, github,
-                                        vercel — or 'all') to a repo's .mcp.json.
+                                        vercel, cairn — or 'all') to a repo's .mcp.json.
   add --list [--repo <dir>]             List the opt-in servers (* = already in the repo).
   vscode [path] [--dry-run]             Same, for VS Code's .vscode/mcp.json
                                         (Copilot/Codex-in-VS-Code agent mode).

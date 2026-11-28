@@ -46,14 +46,14 @@ export interface NotificationPrefs {
  *  `plan` (10-day mythos plan updates) and `runner` (CLI-runner lease fires) are
  *  first-class so a tenant can mute the fleet-lifecycle chatter independently of
  *  per-task events. */
-export const EVENT_FAMILIES = ['task', 'plan', 'runner', 'dispatch', 'message', 'other'] as const;
+export const EVENT_FAMILIES = ['operator', 'task', 'plan', 'runner', 'dispatch', 'message', 'other'] as const;
 
 export const DEFAULT_PREFS: NotificationPrefs = {
   inApp: true,
   push: true,
   email: false, // opt-in — per-event email is heavier than push, off by default
   slack: false, // opt-in — requires a tenant-configured webhook URL to actually deliver
-  events: { task: true, plan: true, runner: true, dispatch: true, message: true, other: true },
+  events: { operator: true, task: true, plan: true, runner: true, dispatch: true, message: true, other: true },
 };
 
 // ── Pure helpers (unit-tested) ──────────────────────────────

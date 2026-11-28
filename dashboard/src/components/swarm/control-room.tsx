@@ -16,6 +16,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { EmptyState } from '@/components/ui/card';
 import { SectionHead } from '@/components/ui/section-head';
 import { HourlyTimeline } from '@/components/swarm/hourly-timeline';
+import { activityRows } from '@/lib/activity-feed';
+import { actionAccess, sourceLine, type ActionAccess } from '@/lib/swarm-access';
 import { useSwarmAction, type ActionNotice } from '@/components/swarm/use-swarm-action';
 import { TONE } from '@/components/ui/tone';
 import { cn } from '@/lib/utils';
@@ -111,6 +113,8 @@ export function SwarmControlRoom() {
     <ControlRoomView
       live={data.live}
       fetchedAt={data.fetchedAt}
+      access={actionAccess(data)}
+      source={sourceLine(data.source, sydneyTime)}
       run={action.run}
       pending={action.pending}
       notice={action.notice}
@@ -124,6 +128,8 @@ type Run = (id: string, req: SwarmActionRequest) => Promise<boolean>;
 function ControlRoomView({
   live,
   fetchedAt,
+  access,
+  source,
   run,
   pending,
   notice,
@@ -131,6 +137,8 @@ function ControlRoomView({
 }: {
   live: SwarmLive;
   fetchedAt: string;
+  access: ActionAccess;
+  source: { text: string; stale: boolean } | null;
   run: Run;
   pending: string | null;
   notice: ActionNotice | null;
@@ -140,7 +148,8 @@ function ControlRoomView({
   const lanes = orderLanes(live.lanes, coordinators);
   const needs = deriveNeeds(live);
   const activeClaims = live.claims.filter((c) => !c.stale).length;
-  const events = [...live.events].reverse().slice(0, 12);
+  // Newest first, claim bursts folded into one row per lane (lib/activity-feed.ts).
+  const events = activityRows(live.events, 12);
   const timeline = hourlyTimeline(live.events, lanes.map((l) => l.lane));
   const merged = live.events.filter((e) => e.kind === 'merge').length;
 
@@ -155,9 +164,32 @@ function ControlRoomView({
           {lanes.length} lanes · {activeClaims} {activeClaims === 1 ? 'file' : 'files'} claimed · {live.mail.unread} unread mail
         </span>
         <span className="text-[rgb(var(--text-muted))]" aria-live="polite">
-          Updated {sydneyTime(fetchedAt)} · every 10s
+          {source ? (
+            <>
+              {source.text} · checked every 10s
+              {source.stale && (
+                <span className={cn('ml-2 rounded-full px-2 py-0.5 text-label font-semibold', TONE.warn.box, TONE.warn.glyph)}>stale</span>
+              )}
+            </>
+          ) : (
+            <>Updated {sydneyTime(fetchedAt)} · every 10s</>
+          )}
         </span>
       </div>
+
+      {/* Hosted view: why actions are relayed or off — said once, here. */}
+      {access.note && (
+        <p
+          className={cn(
+            'rounded-[var(--radius)] border px-4 py-2.5 text-meta',
+            access.mode === 'read-only'
+              ? 'border-[rgb(var(--warn))]/50 text-[rgb(var(--text-primary))]'
+              : 'border-[rgb(var(--border-subtle))] text-[rgb(var(--text-secondary))]',
+          )}
+        >
+          {access.note}
+        </p>
+      )}
 
       {notice && <NoticeBar notice={notice} onDismiss={onDismiss} />}
 
@@ -176,6 +208,7 @@ function ControlRoomView({
                     key={`${l.host}/${l.lane}`}
                     lane={l}
                     coordinator={coordinators.find((c) => isCoordinatorLane(l, [c]))}
+                    access={access}
                     run={run}
                     pending={pending}
                   />
@@ -194,11 +227,32 @@ function ControlRoomView({
               <EmptyState>Nothing yet today ({live.day}).</EmptyState>
             ) : (
               <ol className={cn(panel, 'divide-y divide-[rgb(var(--border-subtle))]')}>
-                {events.map((e, i) => (
-                  <li key={`${e.t}-${i}`} className="flex gap-3 px-4 py-2.5 text-meta">
-                    <span className="w-12 shrink-0 font-mono tabular-nums text-[rgb(var(--text-muted))]">{sydneyTime(e.t)}</span>
-                    <span className="w-20 shrink-0 font-medium text-[rgb(var(--accent))]">{e.lane}</span>
-                    <span className="min-w-0 text-[rgb(var(--text-secondary))]">{e.label}</span>
+                {events.map((e) => (
+                  // Phone: time + lane on one line above the text (three
+                  // columns left the text ~170px at 390). sm+: three columns.
+                  <li key={e.key} className="flex flex-col gap-0.5 px-4 py-2.5 text-meta sm:flex-row sm:gap-3">
+                    <span className="flex shrink-0 gap-3">
+                      <span className="w-12 shrink-0 font-mono tabular-nums text-[rgb(var(--text-muted))]">{sydneyTime(e.t)}</span>
+                      <span className="shrink-0 font-medium text-[rgb(var(--accent))] sm:w-20">{e.lane}</span>
+                    </span>
+                    {/* Subjects and paths may have no spaces to break on, so wrap anywhere. */}
+                    {e.files && e.files.length > 1 ? (
+                      <details className="group min-w-0 flex-1 text-[rgb(var(--text-secondary))]">
+                        <summary className="cursor-pointer list-none [overflow-wrap:anywhere] hover:text-[rgb(var(--text-primary))]">
+                          {e.label} <span aria-hidden="true" className="text-[rgb(var(--text-muted))] group-open:hidden">›</span>
+                        </summary>
+                        <ul className="mt-1 space-y-0.5 text-label">
+                          {e.files.map((f) => (
+                            <li key={f.full} title={f.full} className="[overflow-wrap:anywhere]">
+                              <span className="font-mono text-[rgb(var(--text-primary))]">{f.name}</span>{' '}
+                              <span className="text-[rgb(var(--text-muted))]">{f.full.slice(0, f.full.length - f.name.length)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    ) : (
+                      <span title={e.files?.[0]?.full} className="min-w-0 flex-1 text-[rgb(var(--text-secondary))] [overflow-wrap:anywhere]">{e.label}</span>
+                    )}
                   </li>
                 ))}
               </ol>
@@ -216,7 +270,13 @@ function ControlRoomView({
             ) : (
               <ul className="space-y-3">
                 {needs.map((n) => (
-                  <NeedCard key={n.id} need={n} busy={pending === n.id} onAct={(need) => need.act && void run(need.id, need.act)} />
+                  <NeedCard
+                    key={n.id}
+                    need={n}
+                    busy={pending === n.id}
+                    disabled={!!n.act && !access.can(n.act.verb)}
+                    onAct={(need) => need.act && void run(need.id, need.act)}
+                  />
                 ))}
               </ul>
             )}
@@ -241,6 +301,7 @@ function ControlRoomView({
                     key={m.id}
                     mail={m}
                     busy={pending === m.id}
+                    canAck={access.can('ack')}
                     onAck={(id) => void run(id, { verb: 'ack', messageId: id })}
                   />
                 ))}
@@ -290,11 +351,13 @@ const dangerBtn =
 function LaneCard({
   lane,
   coordinator,
+  access,
   run,
   pending,
 }: {
   lane: LaneRow;
   coordinator?: CoordinatorLease;
+  access: ActionAccess;
   run: Run;
   pending: string | null;
 }) {
@@ -369,11 +432,18 @@ function LaneCard({
 
       {mode === 'none' ? (
         <div className="mt-auto flex flex-wrap gap-2">
-          <button type="button" className={btn} onClick={() => setMode('tell')}>
+          <button type="button" className={cn(btn, 'disabled:opacity-50')} disabled={!access.can('tell')} onClick={() => setMode('tell')}>
             Message
           </button>
+          {/* Hand-off never relays: on the hosted view it waits for the Mac's own dashboard. */}
           {coordinator && (
-            <button type="button" className={btn} onClick={() => setMode('handoff')}>
+            <button
+              type="button"
+              className={cn(btn, 'disabled:opacity-50')}
+              disabled={!access.can('handoff')}
+              title={access.can('handoff') ? undefined : 'Hand-off runs only on the coordinator’s Mac'}
+              onClick={() => setMode('handoff')}
+            >
               Hand off…
             </button>
           )}
@@ -430,14 +500,14 @@ const NEED_EDGE: Record<Need['tone'], string> = {
  * `onAct` an in-page action is a button; without it (Today) the action links
  * to /swarm, where it runs.
  */
-export function NeedCard({ need, onAct, busy = false }: { need: Need; onAct?: (need: Need) => void; busy?: boolean }) {
+export function NeedCard({ need, onAct, busy = false, disabled = false }: { need: Need; onAct?: (need: Need) => void; busy?: boolean; disabled?: boolean }) {
   return (
     <li className={cn(panel, NEED_EDGE[need.tone], 'space-y-2 p-4')}>
       <p className={cn('text-label font-semibold', TONE[need.tone].glyph)}>{need.label}</p>
       <p className="text-meta font-semibold text-[rgb(var(--text-primary))]">{need.title}</p>
       <p className="text-meta text-[rgb(var(--text-secondary))]">{need.detail}</p>
       {need.act && onAct ? (
-        <button type="button" disabled={busy} onClick={() => onAct(need)} className={cn(btn, 'disabled:opacity-60')}>
+        <button type="button" disabled={busy || disabled} onClick={() => onAct(need)} className={cn(btn, 'disabled:opacity-60')}>
           {busy ? 'Working…' : need.action}
         </button>
       ) : need.act ? (
@@ -455,7 +525,7 @@ export function NeedCard({ need, onAct, busy = false }: { need: Need; onAct?: (n
   );
 }
 
-function MailItem({ mail, busy, onAck }: { mail: MailRow; busy: boolean; onAck: (id: string) => void }) {
+function MailItem({ mail, busy, canAck, onAck }: { mail: MailRow; busy: boolean; canAck: boolean; onAck: (id: string) => void }) {
   return (
     <li className="space-y-1 px-4 py-3">
       <p className="text-label text-[rgb(var(--text-muted))]">
@@ -467,7 +537,7 @@ function MailItem({ mail, busy, onAck }: { mail: MailRow; busy: boolean; onAck: 
       {!mail.acked && (
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || !canAck}
           onClick={() => onAck(mail.id)}
           className="inline-flex items-center rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] px-2.5 py-1 text-label font-medium text-[rgb(var(--text-primary))] transition-colors hover:bg-[rgb(var(--bg-hover))] disabled:opacity-60"
         >

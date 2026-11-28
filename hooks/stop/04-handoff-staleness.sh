@@ -12,19 +12,35 @@ set +e
 command -v jq >/dev/null 2>&1 || exit 0
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-if [ -f "$ROOT/config/session-limits.json" ]; then
+if [ -d "$ROOT/state" ]; then
   AIDIR="$ROOT"
-elif [ -f "$ROOT/AI/config/session-limits.json" ]; then
+elif [ -d "$ROOT/AI/state" ]; then
   AIDIR="$ROOT/AI"
 else
   exit 0
 fi
-CONFIG="$AIDIR/config/session-limits.json"
+_HOOK_PKG="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$_HOOK_PKG/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+CONFIG=""
+if [ -f "$ROOT/config/session-limits.json" ]; then
+  CONFIG="$ROOT/config/session-limits.json"
+elif command -v fw_config >/dev/null 2>&1; then
+  CONFIG="$(fw_config session-limits.json 2>/dev/null || true)"
+fi
+LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LIB="$(fw_lib autosave.sh 2>/dev/null || true)"
+elif [ -f "$_HOOK_PKG/scripts/lib/autosave.sh" ]; then
+  LIB="$_HOOK_PKG/scripts/lib/autosave.sh"
+fi
 HANDOFF="$AIDIR/state/AI_AGENT_HANDOFF.md"
-LIB="$AIDIR/scripts/lib/autosave.sh"
 
+[ -n "$CONFIG" ] && [ -f "$CONFIG" ] || exit 0
 [ -f "$HANDOFF" ] || exit 0
-[ -f "$LIB" ] || exit 0
+[ -n "$LIB" ] && [ -f "$LIB" ] || exit 0
+# shellcheck source=/dev/null
 . "$LIB"
 
 [ "$(jq -r '.autosave.enabled // false' "$CONFIG" 2>/dev/null)" = "true" ] || exit 0

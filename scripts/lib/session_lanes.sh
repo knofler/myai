@@ -23,7 +23,7 @@
 # and safe under `set -euo pipefail` (no `| grep -q`, every probe guarded).
 #
 # After lanes_resolve succeeds these globals describe the session:
-#   LANE_NAME LANE_PID LANE_TTY LANE_CFG LANE_CWD LANE_REPO
+#   LANE_NAME LANE_PROFILE LANE_PID LANE_TTY LANE_CFG LANE_CWD LANE_REPO
 #   LANE_KIND   tmux | iterm | terminal | unknown
 #   LANE_TMUX   tmux session name (kind=tmux, display only)
 #   LANE_TMUX_PANE  tmux pane id (%N) — what reads/types TARGET, so a split or
@@ -145,8 +145,22 @@ lanes_load() {
 $1
 EOF
   LANE_REPO="$(_lanes_repo_of "$LANE_CWD")"
+  # LANE_PROFILE keeps the profile (tech/personal/agy/…) for tool-specific
+  # handling; LANE_NAME is the ADDRESS label. A lane label belongs only to a
+  # session in the swarm repo — an app-repo session (plank, pid 87319 under
+  # the tech profile, 2026-11-24) is labelled by its repo, so nudge/tell mail
+  # host/<repo>, not host/tech.
+  LANE_PROFILE="$LANE_NAME"
+  if _lanes_is_lane "$LANE_NAME" && [ -n "$LANE_REPO" ] && [ "$LANE_REPO" != "$(_lanes_master_repo)" ]; then
+    LANE_NAME="$LANE_REPO"
+  fi
   _lanes_kind "$LANE_PID" "$LANE_TTY"
 }
+
+_lanes_master_repo() { printf '%s' "${SWARM_REPO:-ai_management}" | tr '[:upper:]' '[:lower:]'; }
+# _lanes_is_lane <label> → 0 for a swarm lane label (tech/personal/agy/doorway…);
+# default/qwen are plain sessions, not lanes, and stay repo-agnostic.
+_lanes_is_lane() { case "$1" in ''|default|qwen) return 1 ;; *) return 0 ;; esac; }
 
 # lanes_match <target> [repo] → candidate rows for a `check <target>`: a lane
 # name (session_is_profile_label), a live-session label / tmux session
@@ -164,7 +178,14 @@ lanes_match() {
       printf '%s\n' "$all" | while IFS= read -r row; do
         [ -n "$row" ] || continue
         [ "$(printf '%s' "$row" | cut -f5)" = "$tl" ] || continue
-        if [ -n "$rl" ] && [ "$(_lanes_repo_of "$(printf '%s' "$row" | cut -f4)")" != "$rl" ]; then continue; fi
+        # No repo named → a lane label resolves only to the swarm repo's
+        # session (`nudge tech` must not reach an app-repo tab on the tech
+        # profile). Naming a repo (`check tech plank`) still narrows to it.
+        if [ -n "$rl" ]; then
+          [ "$(_lanes_repo_of "$(printf '%s' "$row" | cut -f4)")" = "$rl" ] || continue
+        elif _lanes_is_lane "$tl"; then
+          [ "$(_lanes_repo_of "$(printf '%s' "$row" | cut -f4)")" = "$(_lanes_master_repo)" ] || continue
+        fi
         printf '%s\n' "$row"
       done
       return 0
@@ -222,7 +243,7 @@ EOF
 lanes_resolve() {
   local target="$1" repo="${2:-}" want="${3:-}" rows n own best row self
   # shellcheck disable=SC2034  # LANE_* are the public result, read by callers
-  LANE_NAME="" LANE_PID="" LANE_TTY="" LANE_CFG="" LANE_CWD="" LANE_REPO="" LANE_KIND="" LANE_TMUX="" LANE_TMUX_PANE=""
+  LANE_NAME="" LANE_PROFILE="" LANE_PID="" LANE_TTY="" LANE_CFG="" LANE_CWD="" LANE_REPO="" LANE_KIND="" LANE_TMUX="" LANE_TMUX_PANE=""
   rows="$(lanes_match "$target" "$repo")"
   # Never pick the calling session: resolve is for acting on ANOTHER session
   # (nudge / takeover / ping), so drop self before counting (PR #481 review).
@@ -317,7 +338,13 @@ PY
 # record status (busy | idle | shell …) with the screen footer:
 #   • a busy screen always wins — the record cannot see a permission/question
 #     prompt, and typing into one would answer it;
-#   • record busy / shell / anything not "idle" → busy (never type into it);
+#   • record "shell" = waiting at the prompt with only a BACKGROUND shell task
+#     running (the mail watcher every lane keeps armed) → the screen decides:
+#     idle when the footer reads idle, busy when the screen is unreadable. A
+#     foreground tool call shows "esc to interrupt", which wins above. Before
+#     2026-11-05 this was busy, so `tell` never typed into an idle lane whose
+#     watcher was armed — personal sat "BUSY" at its prompt and mail waited;
+#   • record busy / anything else not "idle" → busy (never type into it);
 #   • record idle → idle; no record (agy) → the screen verdict.
 lanes_state() {
   local scr rec
@@ -326,6 +353,7 @@ lanes_state() {
   rec="$(lanes_record_field status)"
   case "$rec" in
     idle) echo idle ;;
+    shell) [ "$scr" = idle ] && echo idle || echo busy ;;
     "") echo "$scr" ;;
     *) echo busy ;;
   esac

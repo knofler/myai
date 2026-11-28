@@ -1,8 +1,17 @@
 import type { NextConfig } from 'next';
 import createNextIntlPlugin from 'next-intl/plugin';
-import { securityHeaders } from './src/lib/security-headers';
+import { frameHeaders, securityHeaders } from './src/lib/security-headers';
+import { FRAME_ROUTES } from './src/lib/plan-frame';
 
 const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
+
+/** 301 the alias host to the canonical origin (env-driven; empty when unset). */
+function canonicalHostRedirect() {
+  const alias = (process.env.MYAI_DASHBOARD_ALIAS_HOST || '').trim();
+  const origin = (process.env.MYAI_DASHBOARD_CANONICAL_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (!alias || !origin) return [];
+  return [{ source: '/:path*', has: [{ type: 'host' as const, value: alias }], destination: `${origin}/:path*`, statusCode: 301 as const }];
+}
 
 const nextConfig: NextConfig = {
   output: 'standalone',
@@ -21,6 +30,12 @@ const nextConfig: NextConfig = {
   // keeps working via a redirect into its new home.
   async redirects() {
     return [
+      // ONE origin for the installed app (operator, 10 Nov 2026). When one deployment answers on two
+      // hosts, an iPhone home-screen app is bound to ONE origin, so landing on the other host shows
+      // iOS's out-of-scope browser chrome. Every request to the alias host goes 301 to the canonical
+      // origin, path kept. Both hosts come from the build env (MYAI_DASHBOARD_ALIAS_HOST,
+      // MYAI_DASHBOARD_CANONICAL_ORIGIN); unset → no redirect. Listed first: it wins.
+      ...canonicalHostRedirect(),
       { source: '/schedule', destination: '/work?tab=schedules', permanent: false },
       { source: '/tasks', destination: '/work', permanent: false },
       { source: '/plan', destination: '/work?tab=plans', permanent: false },
@@ -39,6 +54,8 @@ const nextConfig: NextConfig = {
       { source: '/patterns', destination: '/registry?tab=patterns', permanent: false },
       { source: '/sona', destination: '/memory', permanent: false },
       { source: '/sessions', destination: '/memory?tab=sessions', permanent: false },
+      // Settings redesign (phase 6): Connections is Settings' landing page.
+      { source: '/connectors', destination: '/settings', permanent: false },
     ];
   },
   outputFileTracingExcludes: {
@@ -50,26 +67,36 @@ const nextConfig: NextConfig = {
   },
   // Heavy static caching (Vercel serves these headers at its edge).
   // /_next/static/* is already immutable-cached by Next automatically; the
-  // gap is public/ assets, which Vercel defaults to max-age=0 must-revalidate
-  // (a revalidation round-trip on every load). Icons/manifest get a day of
-  // hard cache + a week of stale-while-revalidate — snappy repeat loads that
-  // still pick up a rebrand within a day without stranding installed
-  // home-screen apps for a year. sw.js stays revalidate-always: long-caching
-  // a service worker delays every future update of everything it controls.
+  // gap is public/ assets, which Vercel defaults to max-age=0 must-revalidate.
+  // Icons and splash screens: 5 minutes then revalidate, and their URLs are
+  // versioned (?v=ICON_VERSION). Manifest and sw.js: revalidate always.
+  // Long icon caching stranded the old icon on iPhones (10 Nov 2026).
   async headers() {
     return [
       // Audit M-6 (v1 G5): CSP, framing, nosniff, referrer, HSTS on every route.
       { source: '/:path*', headers: securityHeaders() },
+      // Plans' sandboxed frames: a later match overrides the same header keys,
+      // so these (and only these) get the frame policy (lib/security-headers.ts).
+      { source: FRAME_ROUTES, headers: frameHeaders() },
       {
-        source: '/:file(icon.svg|icon-192.png|icon-512.png|apple-touch-icon.png|apple-touch-icon.svg)',
+        // Icons: 5 minutes, then revalidate. A day of hard cache + a week of stale-while-revalidate
+        // kept the old icon on iPhones after the vermilion release (hotfix, 10 Nov 2026).
+        // The URLs are also versioned (?v=ICON_VERSION, lib/pwa.ts).
+        source: '/:file(favicon.svg|icon.svg|icon-32.png|icon-192.png|icon-512.png|icon-maskable-512.png|icon-maskable.svg|apple-touch-icon.png|apple-touch-icon.svg|apple-touch-icon-precomposed.png|apple-touch-icon-180x180.png)',
         headers: [
-          { key: 'Cache-Control', value: 'public, max-age=86400, stale-while-revalidate=604800' },
+          { key: 'Cache-Control', value: 'public, max-age=300, must-revalidate' },
+        ],
+      },
+      {
+        source: '/pwa/:file*',
+        headers: [
+          { key: 'Cache-Control', value: 'public, max-age=300, must-revalidate' },
         ],
       },
       {
         source: '/manifest.webmanifest',
         headers: [
-          { key: 'Cache-Control', value: 'public, max-age=3600, stale-while-revalidate=86400' },
+          { key: 'Cache-Control', value: 'public, max-age=0, must-revalidate' },
         ],
       },
       {

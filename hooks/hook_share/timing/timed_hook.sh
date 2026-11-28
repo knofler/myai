@@ -9,7 +9,7 @@
 #
 # WHAT: .claude/settings.json invokes each SessionStart hook THROUGH this
 # wrapper:
-#   "command": "./hooks/hook_share/timing/timed_hook.sh ./hooks/session/03-docker-health.sh"
+#   "command": "\"$CLAUDE_PROJECT_DIR\"/hooks/hook_share/timing/timed_hook.sh \"$CLAUDE_PROJECT_DIR\"/hooks/session/03-docker-health.sh"
 # The wrapper forwards stdin (the hook JSON, which carries session_id) and all
 # output untouched, preserves the hook's exit code, and appends one line
 #   <boot_id> <start_ms> <dur_ms> <exit> <hook_basename>
@@ -148,10 +148,17 @@ if [ -z "$LOG_FILE" ]; then
         # Per-machine suffix (same convention as .session-metrics — see
         # scripts/lib/local_state.sh for the Dropbox write-race root cause).
         local_state_path() { printf '%s' "$1"; }
-        LSL="$ROOT/scripts/lib/local_state.sh"
-        [ -f "$LSL" ] || LSL="$ROOT/AI/scripts/lib/local_state.sh"
+        _FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
         # shellcheck source=/dev/null
-        [ -f "$LSL" ] && . "$LSL"
+        [ -f "$_FW_RES" ] && . "$_FW_RES"
+        LSL=""
+        if command -v fw_lib >/dev/null 2>&1; then
+            LSL="$(fw_lib local_state.sh 2>/dev/null || true)"
+        else
+            LSL="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." 2>/dev/null && pwd)/scripts/lib/local_state.sh"
+        fi
+        # shellcheck source=/dev/null
+        [ -n "$LSL" ] && [ -f "$LSL" ] && . "$LSL"
         LOG_FILE="$(local_state_path "$STATE_DIR/.hook-timing.log")"
     fi
 fi
@@ -203,7 +210,7 @@ record_entry "$RC"
 EXPECTED="${HOOK_TIMING_EXPECTED:-}"
 if [ -z "$EXPECTED" ]; then
     SETTINGS="${HOOK_TIMING_SETTINGS:-$ROOT/.claude/settings.json}"
-    EXPECTED="$(grep -c 'timed_hook.sh' "$SETTINGS" 2>/dev/null)"
+    EXPECTED="$(grep -cE 'timed_hook\.sh|myai hook[^"]*--timed' "$SETTINGS" 2>/dev/null)"
 fi
 case "$EXPECTED" in ''|*[!0-9]*) EXPECTED=0 ;; esac
 
@@ -217,9 +224,16 @@ if [ "$EXPECTED" -gt 0 ] && [ "$GOT" -ge "$EXPECTED" ]; then
     if ( set -C; : > "$MARK" ) 2>/dev/null; then
         BUDGET_MS="${HOOK_TIMING_BUDGET_MS:-}"
         CONF_MAX="" CONF_KEEP=""
-        CONF="$ROOT/config/session-limits.json"
-        [ -f "$CONF" ] || CONF="$ROOT/AI/config/session-limits.json"
-        if [ -f "$CONF" ] && command -v python3 >/dev/null 2>&1; then
+        _FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+        # shellcheck source=/dev/null
+        [ -f "$_FW_RES" ] && . "$_FW_RES"
+        CONF=""
+        if command -v fw_config >/dev/null 2>&1; then
+            CONF="$(fw_config session-limits.json 2>/dev/null || true)"
+        else
+            CONF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." 2>/dev/null && pwd)/config/session-limits.json"
+        fi
+        if [ -n "$CONF" ] && [ -f "$CONF" ] && command -v python3 >/dev/null 2>&1; then
             # One python3 spawn, three values: "budget max keep".
             CONF_VALS="$(python3 -c 'import json,sys
 try:

@@ -24,7 +24,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# ROTATE_REPO_DIR: the repo whose state/ to rotate. Since ADR-041 the SessionStart
+# hook runs the PACKAGE's copy of this script, so SCRIPT_DIR/.. is the package,
+# not the session's repo; the hook passes the repo here. Default keeps the old
+# "rotate my own repo" behaviour for direct calls.
+REPO_DIR="$(cd "${ROTATE_REPO_DIR:-$SCRIPT_DIR/..}" && pwd)"
 STATE="$REPO_DIR/state/STATE.md"
 HANDOFF="$REPO_DIR/state/AI_AGENT_HANDOFF.md"
 ARCHIVE_DIR="$REPO_DIR/state/archive"

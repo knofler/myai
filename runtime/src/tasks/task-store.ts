@@ -201,6 +201,8 @@ export interface CreateTaskInput {
   priority?: TaskPriority;
   assignedAgent?: string;
   recommendedModel?: string;
+  /** Doorway API lane job class — see ITask.jobClass (shared/db.ts). */
+  jobClass?: string;
   /** See ITask.recommendedModelPreference (shared/db.ts) — true marks this as
    *  a demotable preference rather than an absolute pin. */
   recommendedModelPreference?: boolean;
@@ -233,6 +235,7 @@ export interface UpdateTaskInput {
   assignedAgent?: string;
   recommendedModel?: string;
   recommendedModelPreference?: boolean;
+  jobClass?: string;
   prUrl?: string;
   notes?: string;
   telegramMessageId?: number;
@@ -243,7 +246,7 @@ export interface UpdateTaskInput {
   /** Execution-lane stamp (task-b1776200) — stamped by the runner at review
    *  close-off, once it's settled whether the normal Claude chain or the
    *  non-Claude agentic FALLBACK lane (DeepSeek/Kimi) actually landed the fix. */
-  executionLane?: 'claude' | 'agentic-fallback';
+  executionLane?: 'claude' | 'agentic-fallback' | 'api-credit';
   executionProvider?: string;
   /** Work-type routing stamp (task-de8b40ff) — the WORK_TYPE_TIER_MAP decision
    *  (plan/MULTI_PROVIDER_ORCHESTRATION.md §3) resolved for this task: the
@@ -366,6 +369,7 @@ export interface TaskView {
   assignedAgent?: string;
   recommendedModel?: string;
   recommendedModelPreference?: boolean;
+  jobClass?: string;
   source: TaskSource;
   sourceId?: string;
   prUrl?: string;
@@ -374,7 +378,7 @@ export interface TaskView {
   routedProfile?: string;
   routedModel?: string;
   routedComplexity?: string;
-  executionLane?: 'claude' | 'agentic-fallback';
+  executionLane?: 'claude' | 'agentic-fallback' | 'api-credit';
   executionProvider?: string;
   workType?: string;
   workTypeTier?: string;
@@ -413,6 +417,7 @@ function toView(doc: ITask): TaskView {
     status: doc.status,
     assignedAgent: doc.assignedAgent,
     recommendedModel: doc.recommendedModel,
+    jobClass: doc.jobClass,
     recommendedModelPreference: doc.recommendedModelPreference,
     source: doc.source,
     sourceId: doc.sourceId,
@@ -477,6 +482,7 @@ export async function createTask(tenantId: string, input: CreateTaskInput, conne
     status: input.initialStatus === 'paused' ? 'paused' : 'pending',
     assignedAgent: input.assignedAgent,
     recommendedModel: input.recommendedModel,
+    jobClass: input.jobClass,
     recommendedModelPreference: input.recommendedModelPreference,
     source: input.source ?? 'manual',
     sourceId: input.sourceId,
@@ -703,6 +709,7 @@ async function updateTaskImpl(tenantId: string, input: UpdateTaskInput, connecti
   if (input.priority) existing.priority = input.priority;
   if (input.assignedAgent !== undefined) existing.assignedAgent = input.assignedAgent;
   if (input.recommendedModel !== undefined) existing.recommendedModel = input.recommendedModel;
+  if (input.jobClass !== undefined) existing.jobClass = input.jobClass || undefined;
   if (input.recommendedModelPreference !== undefined) existing.recommendedModelPreference = input.recommendedModelPreference;
   if (input.prUrl !== undefined) existing.prUrl = input.prUrl;
   if (input.notes !== undefined) existing.notes = input.notes;

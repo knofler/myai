@@ -16,6 +16,8 @@
 // JSON slice the dashboard CAN assemble one-click, and surfaces the CLI command
 // for the full archive.
 
+import { MAC_ONLY_SHORT } from '@/lib/mac-only';
+
 export const CONTEXT_BUNDLE_KIND = 'myai-context-bundle';
 export const CONTEXT_BUNDLE_VERSION = 1;
 
@@ -111,12 +113,12 @@ export function buildContextSummary(input: ContextLayerInput): ContextSummary {
     {
       layer: 'Brain — memory',
       count: brain?.memoryAtoms ?? 0,
-      detail: brain ? 'cross-repo memory atoms' : 'gateway unreachable',
+      detail: brain ? 'cross-repo memory atoms' : MAC_ONLY_SHORT,
     },
     {
       layer: 'Brain — sessions & handoffs',
       count: brain ? brain.sessions + brain.handoffs : 0,
-      detail: brain ? `${brain.namespaces} namespace${brain.namespaces !== 1 ? 's' : ''}` : 'gateway unreachable',
+      detail: brain ? `${brain.namespaces} namespace${brain.namespaces !== 1 ? 's' : ''}` : MAC_ONLY_SHORT,
     },
   ];
 

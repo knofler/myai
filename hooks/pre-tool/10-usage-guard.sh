@@ -18,9 +18,18 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 # DIRECTORY (not the old exact-filename check) since the real file on disk is
 # now hostname-suffixed, not the bare name.
 local_state_path() { printf '%s' "$1"; }  # fallback if lib below is missing
-LOCAL_STATE_LIB="$ROOT/scripts/lib/local_state.sh"
-[[ -f "$LOCAL_STATE_LIB" ]] || LOCAL_STATE_LIB="$ROOT/AI/scripts/lib/local_state.sh"
-[[ -f "$LOCAL_STATE_LIB" ]] && . "$LOCAL_STATE_LIB"
+_HOOK_PKG="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)"
+_FW_RES="${MYAI_LIB_DIR:-$_HOOK_PKG/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[[ -f "$_FW_RES" ]] && . "$_FW_RES"
+LOCAL_STATE_LIB=""
+if command -v fw_lib >/dev/null 2>&1; then
+  LOCAL_STATE_LIB="$(fw_lib local_state.sh 2>/dev/null || true)"
+elif [[ -f "$_HOOK_PKG/scripts/lib/local_state.sh" ]]; then
+  LOCAL_STATE_LIB="$_HOOK_PKG/scripts/lib/local_state.sh"
+fi
+# shellcheck source=/dev/null
+[[ -n "$LOCAL_STATE_LIB" && -f "$LOCAL_STATE_LIB" ]] && . "$LOCAL_STATE_LIB"
 
 # Find metrics file
 METRICS_FILE=""
@@ -33,12 +42,12 @@ fi
 # No metrics file = usage guard not initialized, skip
 [[ -z "$METRICS_FILE" || ! -f "$METRICS_FILE" ]] && exit 0
 
-# Find config
+# Find config: per-repo override at $ROOT/config/session-limits.json, else installed myai package
 CONFIG_FILE=""
 if [[ -f "$ROOT/config/session-limits.json" ]]; then
   CONFIG_FILE="$ROOT/config/session-limits.json"
-elif [[ -f "$ROOT/AI/config/session-limits.json" ]]; then
-  CONFIG_FILE="$ROOT/AI/config/session-limits.json"
+elif command -v fw_config >/dev/null 2>&1; then
+  CONFIG_FILE="$(fw_config session-limits.json 2>/dev/null || true)"
 fi
 
 # ── Read current metrics (whitespace-tolerant — Claude Code `!` adds indentation) ──

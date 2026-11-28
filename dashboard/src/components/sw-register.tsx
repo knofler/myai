@@ -1,14 +1,11 @@
 'use client';
 
-import { useEffect } from 'react';
+import Script from 'next/script';
 
-// Registers the service worker so the dashboard is installable + offline-capable.
+// Loads the fleet PWA client (public/pwa/pwa.js, from ai_management templates/pwa):
+// registers /sw.js, shows "Update available · Reload" when a new version is
+// deployed, the one-time iPhone "Add to Home Screen" hint and the Chrome
+// install prompt. One script, so every BGB app behaves the same.
 export function ServiceWorkerRegister() {
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-    const register = () => navigator.serviceWorker.register('/sw.js').catch(() => undefined);
-    if (document.readyState === 'complete') register();
-    else window.addEventListener('load', register, { once: true });
-  }, []);
-  return null;
+  return <Script src="/pwa/pwa.js" strategy="afterInteractive" />;
 }

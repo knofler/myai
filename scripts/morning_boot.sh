@@ -51,8 +51,9 @@
 #     operator still sat down to nothing — no claude session existed, because
 #     this routine never opened one. D1's end state is a session "waiting for
 #     instructions". Phase 9 opens the master repo's swarm-master anchor
-#     (remote_fleet.sh start AI — tmux-owned, labelled "<host> - AI", idle =
-#     zero tokens, phone-drivable) and PROVES it is live through that script's
+#     (remote_fleet.sh start AI — a VISIBLE iTerm tab beside the operator's own
+#     "<host> - …" tabs, never tmux (operator GO 2026-11-06), labelled
+#     "<host> - AI", idle = zero tokens, phone-drivable) and PROVES it is live through that script's
 #     own status view. Phase 10 turns the D9 ping into a RECORDED phase: for a
 #     week notify-telegram.sh exited 0 on an empty TELEGRAM_ALLOWED_CHATS and no
 #     ping ever left the machine — invisible, because nothing recorded it.
@@ -70,6 +71,7 @@
 #   env BOOT_DOORWAY_REPOS="AI"            # fleet repo names to open a master session for (phase 9)
 #   env BOOT_DOORWAY_TIMEOUT=180           # seconds before phase 9 gives up on remote_fleet start
 #   env BOOT_SUITES_TIMEOUT=1200           # seconds before phase 7 kills the whole run_all (FAIL, run continues)
+#   env BOOT_SUITE_TIMEOUT=180             # per-suite cap inside that run (RUN_ALL_SUITE_TIMEOUT); a hung suite is FAILED, the rest still run
 #
 # Install the 08:00 Mon–Fri schedule:  ./scripts/setup_boot_schedule.sh
 # bash 3.2-safe (macOS system bash). No associative arrays, no mapfile.
@@ -178,7 +180,7 @@ verdict_of() {
 
 say "── boot $STARTED_AT on $HOST ──"
 if [ "$DRY" = 1 ]; then
-  say "DRY-RUN: would run resync · collaborator-activity · selfheal · dropbox --clean-safe · gateway+dashboard rebuild · stack verify · MCP verify · fleet MCP converge+verify (every repo's .mcp.json) · code check · runner health · gh runners (per runner) · master doorway (remote_fleet start ${BOOT_DOORWAY_REPOS:-AI}) · swarm master (lease + watcher) · ping (recorded)"
+  say "DRY-RUN: would run resync · overnight from the other Mac (top of report) · peer master check (peer_master_check.sh) · collaborator-activity · selfheal · dropbox --clean-safe · gateway+dashboard rebuild · stack verify · MCP verify · fleet MCP converge+verify (every repo's .mcp.json) · code check · runner health · gh runners (per runner) · master doorway (remote_fleet start ${BOOT_DOORWAY_REPOS:-AI}) · agy doorway · AI-repo lanes in iTerm (boot_lanes.sh) · roll call (roll_call.sh) · swarm roles (git) · mail container (myai-mail) · swarm master (lease + watcher) · ping (recorded)"
   exit 0
 fi
 
@@ -194,6 +196,70 @@ if [ -f "$ROOT/scripts/resync.sh" ]; then
   else                   record FAIL "reconcile (code+brain)" "NEEDS OPERATOR — $SUM"; fi
 else
   record WARN "reconcile (code+brain)" "resync.sh absent"
+fi
+
+# ── 1a. overnight from the other Mac (operator rule 2026-11-06) ───────────────
+# The office Mac works mornings and sleeps from the afternoon; the home Mac is
+# always on. The FIRST thing this report says is what the other Mac did since
+# this Mac's last DOORWAY CLOSE: its handoff lines, runner fires + task results,
+# and PRs opened/merged fleet-wide (scripts/boot_overnight.sh, fail-soft per
+# source). It reads origin/test's handoff, so a checkout that could not
+# reconcile (phase 1 FAIL) still shows what was pushed overnight. The section
+# is written at the TOP of the report, above the phase table.
+OVERNIGHT=""
+if [ -f "$ROOT/scripts/boot_overnight.sh" ]; then
+  OHF="$(mktemp -t bootovernight.XXXXXX)"
+  git -C "$ROOT" show origin/test:state/AI_AGENT_HANDOFF.md > "$OHF" 2>/dev/null || cp "$ROOT/state/AI_AGENT_HANDOFF.md" "$OHF" 2>/dev/null || : > "$OHF"
+  OVERNIGHT="$(bash "$ROOT/scripts/boot_overnight.sh" --root "$ROOT" --host "$HOST" --handoff "$OHF" </dev/null 2>>"$LOG")"; ORC=$?
+  rm -f "$OHF"
+  OHEAD="$(printf '%s\n' "$OVERNIGHT" | head -1 | sed 's/^## //')"
+  OUNKNOWN="$(printf '%s\n' "$OVERNIGHT" | grep -cE 'unknown \(check|unreadable' || true)"
+  if [ "$ORC" != 0 ] || [ -z "$OVERNIGHT" ]; then
+    record WARN "overnight report" "boot_overnight.sh rc=$ORC — section missing; run: bash scripts/boot_overnight.sh"
+  elif [ "${OUNKNOWN:-0}" -gt 0 ]; then
+    record WARN "overnight report" "$OHEAD — $OUNKNOWN source(s) unknown (see the section at the top)"
+  else
+    record PASS "overnight report" "$OHEAD — at the top of this report"
+  fi
+fi
+
+# ── 1a1. HANDOVER QUEUE: a wrap that ran while the gateway was down left its
+# durable writes in state/handover_queue/; send them now (HANDOVER_VERIFIED
+# 2026-11-26). Silent when the queue is empty.
+HANDOVER=""
+if [ -f "$ROOT/scripts/handover.sh" ]; then
+  HQ="$(bash "$ROOT/scripts/handover.sh" replay </dev/null 2>>"$LOG")"; HQRC=$?
+  HQL="$(printf '%s\n' "$HQ" | grep -m1 '^HANDOVER_REPLAY=' | sed 's/^HANDOVER_REPLAY=//')"
+  case "$HQL" in
+    NONE*|"") : ;;
+    OK*) record PASS "handover queue" "$HQL — queued wrap handover sent" ;;
+    *)   record WARN "handover queue" "${HQL:-rc=$HQRC} — still queued in state/handover_queue/; replays at next boot or resync" ;;
+  esac
+fi
+
+# ── 1a2. PEER MASTER CHECK: the two Macs' masters check each other (2026-11-25)
+# Peer swarm-coordinator lease, its last PEER STATUS + unread requests to us,
+# lane PRs, runner queue, local Dropbox-echoed WIP; writes
+# state/boot/PEER_CHECK.<host>.md and mails the peer our PEER STATUS
+# (kind=result: logged by the router, wakes nobody). BOOT_PEER_CHECK=0 skips.
+if [ -f "$ROOT/scripts/peer_master_check.sh" ] && [ "${BOOT_PEER_CHECK:-1}" != 0 ]; then
+  PCOUT="$(BOOT_HOST_OVERRIDE="$HOST" bash "$ROOT/scripts/peer_master_check.sh" --root "$ROOT" --host "$HOST" --quiet </dev/null 2>&1)"; PCRC=$?
+  printf '%s\n' "$PCOUT" >> "$LOG"
+  PCSUM="$(sed -n 's/^- \*\*Summary:\*\* //p' "$ROOT/state/boot/PEER_CHECK.$HOST.md" 2>/dev/null | head -1 | cut -c1-300)"
+  case "$PCRC" in
+    0) record PASS "PEER MASTER" "${PCSUM:-in sync} — state/boot/PEER_CHECK.$HOST.md" ;;
+    *) record WARN "PEER MASTER" "${PCSUM:-rc=$PCRC} — state/boot/PEER_CHECK.$HOST.md" ;;
+  esac
+  # Section 6 of the peer check is the re-verified WRAP HANDOVER from the other
+  # Mac; it is copied to the top of this report next to the overnight section.
+  HANDOVER="$(sed -n '/^## 6\. HANDOVER/,$p' "$ROOT/state/boot/PEER_CHECK.$HOST.md" 2>/dev/null | sed '1s/^## 6\. /## /')"
+  HOSUM="$(printf '%s\n' "$HANDOVER" | sed -n 's/^- from \(.*\)/\1/p' | head -1 | cut -c1-200)"
+  case "$HANDOVER" in
+    "") : ;;
+    *"Unverifiable ("[1-9]*) record WARN "HANDOVER" "${HOSUM:-see report} — some refs could not be re-verified" ;;
+    *"(skipped)"*) : ;;
+    *) record PASS "HANDOVER" "${HOSUM:-none from the other Mac yet} — re-verified, at the top of this report" ;;
+  esac
 fi
 
 # ── 1b. collaborator activity (new code from other people) ────────────────────
@@ -224,6 +290,27 @@ if [ -f "$ROOT/scripts/machine_selfheal.sh" ]; then
   else record WARN "self-heal" "rc=$RC — $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)"; fi
 else
   record WARN "self-heal" "machine_selfheal.sh absent"
+fi
+
+# config/swarm_roles.txt says, per host, master=<lane> decider=<lane> heavy=tech
+# comms=mail (THE RULE, 2026-11-21). Converge ~/.myai/swarm/master.<host> from it so no
+# per-Mac memory decides who coordinates (the home file said lane=tech/doorway).
+if [ -f "$ROOT/scripts/swarm_roles_converge.sh" ]; then
+  ROUT="$(SHR_HOST="$HOST" bash "$ROOT/scripts/swarm_roles_converge.sh" </dev/null 2>&1)"; RRC=$?
+  printf '%s\n' "$ROUT" >> "$LOG"
+  RSUM="$(printf '%s' "$ROUT" | tail -1 | sed 's/^swarm roles: //' | cut -c1-200)"
+  if [ "$RRC" = 0 ]; then record PASS "swarm roles (git)" "$RSUM"
+  else record FAIL "swarm roles (git)" "$RSUM — fix: config/swarm_roles.txt, then bash scripts/swarm_roles_converge.sh"; fi
+fi
+
+# Operator names (doorway lane, AI-notes guarded owners) live in the NOT-shipped
+# config/operator_defaults.conf. Copy it to ~/.myai so hooks run from the npm
+# package or another repo resolve the same names (AI_RULES §22 stays enforced).
+if [ -f "$ROOT/scripts/operator_defaults_converge.sh" ]; then
+  OOUT="$(bash "$ROOT/scripts/operator_defaults_converge.sh" </dev/null 2>&1)"; ORC=$?
+  printf '%s\n' "$OOUT" >> "$LOG"
+  if [ "$ORC" = 0 ]; then record PASS "operator defaults" "$(printf '%s' "$OOUT" | tail -1 | cut -c1-200)"
+  else record FAIL "operator defaults" "$(printf '%s' "$OOUT" | tail -1 | cut -c1-200) — fix: bash scripts/operator_defaults_converge.sh"; fi
 fi
 
 # ── 2b. claude session-label block (~/.zshrc) ─────────────────────────────────
@@ -257,6 +344,7 @@ if [ -f "$ROOT/scripts/setup_org_dirs.sh" ]; then
     record PASS "claude session-label block" "no managed block yet (setup_org_dirs.sh not run on this Mac)"
   fi
 fi
+[ -f "$ROOT/scripts/converge_context_caps.sh" ] && { CC_OUT="$(bash "$ROOT/scripts/converge_context_caps.sh" --quiet 2>&1)" && record PASS "context caps" "$(printf '%s' "$CC_OUT" | tail -1)" || record WARN "context caps" "$(printf '%s' "$CC_OUT" | tail -1)"; }   # config/context_caps.conf → each profile's settings.json env
 
 # ── 3. Dropbox conflict sweep ─────────────────────────────────────────────────
 # Dropbox is one of the four platform seams the operator holds to <0.1%; a
@@ -309,6 +397,18 @@ fi
 # while the gateway was still unhealthy and left it in Created — nothing
 # retried and nothing proved the UI was up. Its LAST stdout line is the
 # verdict; compose output (stderr) goes to the log.
+# The final wrap quits Docker Desktop (--quiesce-docker), so the 08:00 boot
+# finds the daemon down: start it and wait before giving up (2026-11-27).
+if [ "$DO_BUILD" = 1 ] && command -v docker >/dev/null 2>&1 && ! docker info >/dev/null 2>&1; then
+  say "docker: daemon down — starting Docker Desktop (wait up to ${BOOT_DOCKER_WAIT:-180}s)"
+  ${BOOT_DOCKER_START:-open -g -a "Docker Desktop"} >/dev/null 2>&1 || true
+  DW=0
+  while [ "$DW" -lt "${BOOT_DOCKER_WAIT:-180}" ] && ! docker info >/dev/null 2>&1; do
+    sleep 5; DW=$((DW + 5))
+  done
+  if docker info >/dev/null 2>&1; then record PASS "docker daemon" "started Docker Desktop (${DW}s)"
+  else record FAIL "docker daemon" "Docker Desktop did not come up in ${BOOT_DOCKER_WAIT:-180}s — open it by hand"; fi
+fi
 if [ "$DO_BUILD" = 1 ]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     SUV_OUT="$(bash "$ROOT/scripts/stack_up_verified.sh" --build --root "$ROOT" 2>>"$LOG")"; SUV_RC=$?
@@ -324,6 +424,23 @@ if [ "$DO_BUILD" = 1 ]; then
   fi
 else
   record WARN "gateway+dashboard rebuild" "skipped (--no-build)"
+fi
+
+# ── 4a. mail: the token-free swarm master container (myai-mail) ──────────────
+# Default compose profile, restart: unless-stopped (Docker supervises it). The
+# boot (re)creates it on the new code with MYAI_HOST = this Mac, then 9c proves
+# it holds swarm-coordinator:<host>. BOOT_MAIL=0 skips (tests).
+if [ "${BOOT_MAIL:-1}" = 1 ] && grep -q '^  mail:' "$ROOT/docker-compose.yml" 2>/dev/null; then
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if MOUT_UP="$(cd "$ROOT" && MYAI_HOST="$HOST" docker compose up -d --build mail 2>&1)"; then
+      record PASS "mail (myai-mail)" "up on $HOST — supervised (restart: unless-stopped); logs: docker logs myai-mail"
+    else
+      printf '%s\n' "$MOUT_UP" >> "$LOG"
+      record FAIL "mail (myai-mail)" "docker compose up -d mail failed — $(printf '%s' "$MOUT_UP" | tail -1 | cut -c1-160)"
+    fi
+  else
+    record FAIL "mail (myai-mail)" "docker daemon unreachable"
+  fi
 fi
 
 # ── 4b. restart policy: only myai-* auto-restarts at login (operator rule) ─────
@@ -354,7 +471,7 @@ fi
 if [ -f "$ROOT/scripts/verify_local_stack.sh" ]; then
   OUT="$(bash "$ROOT/scripts/verify_local_stack.sh" 2>&1)"; RC=$?
   printf '%s\n' "$OUT" >> "$LOG"
-  SUM="$(printf '%s' "$OUT" | grep -E '^(FRESH|STALE|DOWN)' | tr '\n' ' ')"
+  SUM="$(printf '%s' "$OUT" | grep -E '^(FRESH|STALE|DOWN|HEALTHY|UNHEALTHY)' | tr '\n' ' ')"
   if [ "$RC" = 0 ]; then record PASS "stack matches HEAD (by content)" "$SUM"
   else record FAIL "stack matches HEAD (by content)" "$SUM"; fi
 else
@@ -391,6 +508,7 @@ fi
 
 # Tool surface: a gateway that answers /health but exposes no tools is the
 # failure that starved the runner once (a dead tasks_claim after image drift).
+TOOLS=""   # set -u: the gateway-down path must not crash the boot (2026-11-27)
 if [ "$HEALTH" = 1 ]; then
   # shellcheck source=scripts/lib/gateway.sh
   [ -f "$ROOT/scripts/lib/gateway.sh" ] && . "$ROOT/scripts/lib/gateway.sh"
@@ -409,6 +527,20 @@ if [ -n "$TOOLS" ] && [ "$TOOLS" -gt 0 ] 2>/dev/null; then
   record PASS "MCP tool surface" "$TOOLS tools exposed"
 else
   record FAIL "MCP tool surface" "tools/list returned nothing — MCP not usable"
+fi
+
+# Gateway access for the durable handover path (HANDOVER_VERIFIED 2026-11-26):
+# tools/list must carry mail_send, handoff_write, brain_commit, memory_store and
+# mail_inbox, plus one handoff_read round trip. RED if any is missing; WARN when
+# the brain has commits it has not pushed.
+if [ -f "$ROOT/scripts/handover.sh" ]; then
+  GA="$(bash "$ROOT/scripts/handover.sh" gateway-check </dev/null 2>&1)"; GARC=$?
+  GAL="$(printf '%s\n' "$GA" | grep -m1 '^GATEWAY_ACCESS=' | sed 's/^GATEWAY_ACCESS=//')"
+  case "$GARC" in
+    0) record PASS "gateway access" "${GAL:-ok}" ;;
+    1) record WARN "gateway access" "${GAL:-warn}" ;;
+    *) record FAIL "gateway access" "${GAL:-rc=$GARC — handover writes would not land}" ;;
+  esac
 fi
 
 # The stdio bridge is what Claude Code itself launches; a working gateway with a
@@ -444,6 +576,17 @@ if [ -f "$ROOT/scripts/setup_antigravity_mcp.sh" ]; then
   else record WARN "antigravity MCP (agy → myai bridge)" "$ASUM"; fi
 fi
 
+# Plans in the myAI app (operator 2026-10-28): import every repo's plan files
+# into Atlas so the hosted Plans pages are current each morning. Verified by
+# its own summary line — any failed repo/file is a WARN.
+if [ -f "$ROOT/scripts/plans_sync.sh" ]; then
+  POUT="$(bash "$ROOT/scripts/plans_sync.sh" 2>&1)"; PRC=$?
+  printf '%s\n' "$POUT" >> "$LOG"
+  PSUM="$(printf '%s' "$POUT" | tail -1 | sed 's/^plans_sync: //')"
+  if [ "$PRC" = 0 ] && printf '%s' "$PSUM" | grep -q ' 0 failed'; then record PASS "plans synced to the app" "$PSUM"
+  else record WARN "plans synced to the app" "${PSUM:-no output}"; fi
+fi
+
 # ── 6c. Docker MCP gateway profiles (Docker MCP rollout A, phase 0) ─────────
 # Converge this Mac's `docker mcp` profiles onto config/docker_mcp_profiles.txt
 # so the .mcp.json `docker` entry finds its lane's profile — no hand-made
@@ -458,6 +601,17 @@ if [ -f "$ROOT/scripts/docker_mcp_profiles.sh" ]; then
     0) record PASS "docker MCP profiles" "$DMSUM" ;;
     2) record WARN "docker MCP profiles" "$DMSUM — docker MCP tools unavailable until Docker Desktop runs" ;;
     *) record FAIL "docker MCP profiles" "$DMSUM — fix: bash scripts/docker_mcp_profiles.sh ensure" ;;
+  esac
+fi
+# Installed myai CLI must carry `hook` (ADR-041 shims); the shims fall back to
+# the hook scripts directly when it does not, so this is a WARN (mail-2950239b).
+if [ -f "$ROOT/scripts/lib/myai_cli_cap.sh" ]; then
+  . "$ROOT/scripts/lib/myai_cli_cap.sh"
+  CAPST="$(myai_cli_cap_status)"
+  case "$CAPST" in
+    ok*) record PASS "myai CLI has hook" "${CAPST#ok }" ;;
+    lacks*) record WARN "myai CLI has hook" "lacks \`hook\` (${CAPST#lacks }) — shims run hooks directly. Fix: $(myai_cli_cap_fix "$ROOT")" ;;
+    *) record WARN "myai CLI has hook" "myai not on PATH — shims run hooks directly. Fix: $(myai_cli_cap_fix "$ROOT")" ;;
   esac
 fi
 if [ -f "$ROOT/scripts/verify_fleet_mcp.sh" ]; then
@@ -500,7 +654,13 @@ case "$SUITES_TIMEOUT" in ''|*[!0-9]*) SUITES_TIMEOUT=1200 ;; esac
 if [ "$QUICK" != 1 ] && [ -f "$ROOT/scripts/tests/run_all.sh" ]; then
   SOUT_FILE="$(mktemp -t bootsuites.XXXXXX)"
   set -m   # job control → the background job leads its own process group
-  bash "$ROOT/scripts/tests/run_all.sh" </dev/null >"$SOUT_FILE" 2>&1 &
+  # Per-suite cap well under the whole-run budget: the slowest healthy suite is
+  # ~36 s (2026-11-16, after test_docker_gate.sh's 3 × 60 s pty stalls were
+  # fixed), so a hung one is killed and named FAILED at 180 s and the rest still
+  # run, instead of eating half the budget at run_all's default 600 s.
+  SUITE_CAP="${BOOT_SUITE_TIMEOUT:-180}"
+  case "$SUITE_CAP" in ''|*[!0-9]*) SUITE_CAP=180 ;; esac
+  RUN_ALL_SUITE_TIMEOUT="$SUITE_CAP" bash "$ROOT/scripts/tests/run_all.sh" </dev/null >"$SOUT_FILE" 2>&1 &
   SPID=$!
   set +m
   W=0; STIMEOUT=0
@@ -515,11 +675,23 @@ if [ "$QUICK" != 1 ] && [ -f "$ROOT/scripts/tests/run_all.sh" ]; then
   printf '%s\n' "$OUT" >> "$LOG"
   if [ "$STIMEOUT" = 1 ]; then
     SRUNNING="$(printf '%s\n' "$OUT" | grep -E '^▶ ' | tail -1 | sed 's/^▶ //')"
-    record FAIL "shell suites (run_all)" "timed out after ${SUITES_TIMEOUT}s (BOOT_SUITES_TIMEOUT) while running ${SRUNNING:-an unknown suite} — killed; rerun: bash scripts/tests/run_all.sh"
+    # Say how far the run got and what was slow: the suite running at the cut
+    # is usually just the unlucky one when the WHOLE run outgrows the budget
+    # (8, 14, 15 Nov: a different suite each time, none of them hung).
+    SDONE="$(printf '%s\n' "$OUT" | grep -cE '^  (✓|✗) .* (PASSED|FAILED)')"
+    STOTAL="$(find "$ROOT/scripts/tests" -maxdepth 1 -name 'test_*.sh' -type f 2>/dev/null | grep -c .)"
+    [ "${STOTAL:-0}" -gt "$SDONE" ] 2>/dev/null || STOTAL=""
+    SSLOW="$(printf '%s\n' "$OUT" | sed -nE 's/^  (✓|✗) (.*) (PASSED|FAILED) \(([0-9]+)s\)$/\4 \2/p' | sort -rn | head -3 | awk '{printf "%s%s %ss", (NR>1?", ":""), $2, $1}')"
+    record FAIL "shell suites (run_all)" "timed out after ${SUITES_TIMEOUT}s (BOOT_SUITES_TIMEOUT) while running ${SRUNNING:-an unknown suite} (suite $((SDONE + 1))${STOTAL:+ of $STOTAL}) — killed${SSLOW:+; slowest finished: $SSLOW}; rerun: bash scripts/tests/run_all.sh"
   else
     SUM="$(printf '%s' "$OUT" | tail -3 | tr '\n' ' ' | cut -c1-200)"
     if [ "$RC" = 0 ]; then record PASS "shell suites (run_all)" "$SUM"
-    else record FAIL "shell suites (run_all)" "$SUM"; fi
+    else
+      # Name the suites that FAILED, not the last lines of output (27 Nov: the
+      # tail named test_swarm_master_config.sh, which had passed).
+      SFAILED="$(printf '%s\n' "$OUT" | sed -nE 's/^  ✗ (.*) FAILED.*/\1/p' | tr '\n' ' ' | sed 's/ $//')"
+      record FAIL "shell suites (run_all)" "${SFAILED:+failed: $SFAILED · }${SUM}"
+    fi
   fi
 fi
 
@@ -530,6 +702,25 @@ if [ -f "$ROOT/scripts/runner_health.sh" ]; then
   SUM="$(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-200)"
   if [ "$RC" = 0 ]; then record PASS "runner health" "$SUM"
   else record WARN "runner health" "$SUM"; fi
+fi
+
+# ── 8a. fleet .git — every repo checkout on THIS Mac (incident 2026-11-20:
+# The office Mac had no agentFlow/.git and blocked 10 P0 tasks for weeks, unreported).
+# boot_git_check.sh parses restore_git_metadata.sh --fleet (dry-run, never
+# --apply): one row per repo missing .git. FAIL on a claim=on host (its runner
+# will block that repo's tasks), WARN on claim=off; one PASS row when clean.
+if [ -f "$ROOT/scripts/boot_git_check.sh" ]; then
+  GCOUT="$(bash "$ROOT/scripts/boot_git_check.sh" </dev/null 2>&1)"
+  printf '%s\n' "$GCOUT" >> "$LOG"
+  while IFS= read -r gcl; do
+    case "$gcl" in
+      "FAIL "*) gcl="${gcl#FAIL }"; record FAIL "git ${gcl%% *}" "${gcl#* }" ;;
+      "WARN "*) gcl="${gcl#WARN }"; record WARN "git ${gcl%% *}" "${gcl#* }" ;;
+      "OK   "*) record PASS "fleet .git" "${gcl#OK   fleet .git }" ;;
+    esac
+  done <<GCEOF
+$GCOUT
+GCEOF
 fi
 
 # ── 8b. self-hosted CI runners — one row PER runner (2026-10-22: N runners per
@@ -593,18 +784,19 @@ else
 fi
 
 # ── 9. master doorway: a session WAITING for instructions (D1, rule 6) ─────────
-# remote_fleet.sh owns the mechanics (tmux-owned session, "<host> - <repo>"
-# label, remote-control handshake, duplicate guard). It is idempotent: an
-# already-live labelled doorway is skipped, a mid-work session is never touched
-# (WARN, with the reason), and a hand-started master session gets the labelled
-# doorway started alongside. Bounded by a timeout so a hung `claude` start can
+# remote_fleet.sh owns the mechanics (a visible iTerm tab beside the operator's
+# "<host> - …" tabs — never tmux, operator GO 2026-11-06 — the "<host> - <repo>"
+# label, the Remote Control proof from the session record, the duplicate
+# guard). It is idempotent: ANY live master session in the repo (iTerm or a
+# legacy tmux one) is left alone — skipped when labelled + Remote Control on,
+# reported (WARN below) when unlabelled or RC-off — never killed, never doubled. Bounded by a timeout so a hung `claude` start can
 # never stall the unattended run. Verified through `remote_fleet.sh status`,
 # not through the start command's own exit code.
 DOORWAY_REPOS="${BOOT_DOORWAY_REPOS:-AI}"
 DOORWAY_TIMEOUT="${BOOT_DOORWAY_TIMEOUT:-180}"
 # The doorway is the swarm MASTER's session (v1 G6: lane from master.<host>,
 # never a hard-coded name) — the same default remote_fleet.sh start uses.
-DLANE="$(role_master_lane 2>/dev/null)"; [ -n "$DLANE" ] || DLANE=default
+DLANE="$(role_doorway_lane 2>/dev/null)"; [ -n "$DLANE" ] || DLANE=default
 if [ -f "$ROOT/scripts/remote_fleet.sh" ]; then
   DOUT_FILE="$(mktemp -t bootdoorway.XXXXXX)"
   # shellcheck disable=SC2086  # DOORWAY_REPOS is a space-separated list of repo names
@@ -652,6 +844,19 @@ if [ -f "$ROOT/scripts/remote_fleet.sh" ]; then
       *) DOORWAY_ST=FAIL; record FAIL "$DNAME" "no $DLANE session for:$DMISSING — ${DSUM:-$(printf '%s' "$DOUT" | tail -2 | tr '\n' ' ' | cut -c1-160)} — fix: bash scripts/remote_fleet.sh start $DOORWAY_REPOS" ;;
     esac
   fi
+  # The AI doorway PAIR (mail-f622de20): one iTerm tab split side by side —
+  # left the Opus doorway (Remote Control), right the Sonnet worker tagged
+  # overflow. remote_fleet start prints one "◆ pair AI OK|WARN|FAILED — …"
+  # line; its own row so a missing worker never hides behind a green doorway.
+  PLINE="$(printf '%s\n' "$DOUT" | grep -E '^  ◆ pair ' | tail -1 | sed 's/^  ◆ pair //')"
+  if [ -n "$PLINE" ]; then
+    PDETAIL="$(printf '%s' "$PLINE" | sed 's/^[^ ]* [A-Z]* — //' | cut -c1-220)"
+    case "$PLINE" in
+      *" OK — "*)     record PASS "doorway pair (AI)" "$PDETAIL" ;;
+      *" FAILED — "*) record FAIL "doorway pair (AI)" "$PDETAIL" ;;
+      *)              record WARN "doorway pair (AI)" "$PDETAIL" ;;
+    esac
+  fi
 else
   DOORWAY_ST=WARN; record WARN "claude-$DLANE doorway" "remote_fleet.sh absent"
 fi
@@ -695,6 +900,50 @@ elif [ -f "$ROOT/scripts/agy_session.sh" ]; then
       esac ;;
     *)
       record FAIL "antigravity doorway" "agy session did not come up — $(printf '%s' "$AOUT" | tail -2 | tr '\n' ' ' | cut -c1-160) — fix: bash scripts/agy_session.sh start --new-tab" ;;
+  esac
+fi
+
+# ── 9c. Fleet terminals: every repo tab the operator would open by hand
+# (operator 2026-11-27). config/boot_terminals.txt lists repo | iTerm profile |
+# claude profile | boot prompt; each missing session gets its own iTerm tab
+# with that profile, runs claude-<profile>, and is sent its boot prompt. Runs
+# BEFORE 9d so a lane it opens (with its prompt) is LIVE there and untouched.
+if [ -f "$ROOT/scripts/boot_terminals.sh" ] && [ -f "$ROOT/config/boot_terminals.txt" ]; then
+  TOUT="$(BOOT_HOST_OVERRIDE="$HOST" bash "$ROOT/scripts/boot_terminals.sh" --root "$ROOT" </dev/null 2>&1)"; TRC=$?
+  printf '%s\n' "$TOUT" >> "$LOG"
+  TSUM="$(printf '%s\n' "$TOUT" | grep -E '^(LIVE|STARTED|FAIL) ' | sed 's/ — .*//' | tr '\n' ';' | sed 's/;$//; s/;/; /g' | cut -c1-400)"
+  if [ "$TRC" = 0 ]; then record PASS "fleet terminals (iTerm)" "${TSUM:-none configured}"
+  else                    record FAIL "fleet terminals (iTerm)" "${TSUM:-boot_terminals.sh rc=$TRC} — fix: bash scripts/boot_terminals.sh"; fi
+fi
+
+# ── 9d. AI-repo lanes: the master starts every lane on its own Mac (2026-11-06)
+# Operator rule: the swarm master starts tech, personal (config/boot_lanes.txt)
+# and agy (9b above) on its own Mac, each in a visible iTerm tab — never tmux —
+# and the boot PROVES each lane is live. boot_lanes.sh leaves a live lane alone,
+# opens a tab running the labelled `claude-<lane>` wrapper otherwise, and decides
+# "live" only from check_session.sh (the process table), never from the opener.
+if [ -f "$ROOT/scripts/boot_lanes.sh" ]; then
+  LOUT="$(BOOT_HOST_OVERRIDE="$HOST" bash "$ROOT/scripts/boot_lanes.sh" --root "$ROOT" </dev/null 2>&1)"; LRC=$?
+  printf '%s\n' "$LOUT" >> "$LOG"
+  LSUM="$(printf '%s\n' "$LOUT" | grep -E '^(LIVE|STARTED|FAIL) ' | tr '\n' ';' | sed 's/;$//; s/;/; /g' | cut -c1-400)"
+  if [ "$LRC" = 0 ]; then record PASS "AI-repo lanes (iTerm)" "${LSUM:-no lanes}"
+  else                    record FAIL "AI-repo lanes (iTerm)" "${LSUM:-boot_lanes.sh rc=$LRC} — fix: bash scripts/boot_lanes.sh"; fi
+fi
+
+# ── 9e. ROLL CALL: mandatory check of every live agent on this host (2026-11-25)
+# Runs after boot_lanes.sh so freshly opened lanes are live; writes
+# state/boot/ROLL_CALL.<host>.md and records one ROLL CALL row in BOOT_REPORT.
+if [ -f "$ROOT/scripts/roll_call.sh" ] && [ "${BOOT_ROLL_CALL:-1}" != 0 ]; then
+  RCOUT="$(BOOT_HOST_OVERRIDE="$HOST" bash "$ROOT/scripts/roll_call.sh" --root "$ROOT" --host "$HOST" --wait "${BOOT_ROLL_CALL_WAIT:-120}" </dev/null 2>&1)"; RCRC=$?
+  printf '%s\n' "$RCOUT" >> "$LOG"
+  RCFILE="$ROOT/state/boot/ROLL_CALL.$HOST.md"
+  RCSUM="$(sed -n 's/^- \*\*Summary:\*\* //p' "$RCFILE" 2>/dev/null | head -1)"
+  [ -n "$RCSUM" ] || RCSUM="$(printf '%s' "$RCOUT" | head -1 | cut -c1-200)"
+  case "$RCRC" in
+    0) record PASS "ROLL CALL" "${RCSUM:-ok} — state/boot/ROLL_CALL.$HOST.md" ;;
+    2) record WARN "ROLL CALL" "${RCSUM:-busy sessions pending} — state/boot/ROLL_CALL.$HOST.md" ;;
+    3) record WARN "ROLL CALL" "${RCSUM:-gateway unreachable} — state/boot/ROLL_CALL.$HOST.md" ;;
+    *) record FAIL "ROLL CALL" "${RCSUM:-no reply (rc=$RCRC)} — state/boot/ROLL_CALL.$HOST.md" ;;
   esac
 fi
 
@@ -765,6 +1014,12 @@ VERDICT="$(verdict_of)"
   echo "- **HEAD:** \`$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)\` on \`$(git -C "$ROOT" branch --show-current 2>/dev/null)\`"
   echo "- **Log:** \`$LOG\`"
   echo
+  if [ -n "$OVERNIGHT" ] || [ -n "$HANDOVER" ]; then
+    [ -n "$OVERNIGHT" ] && { printf '%s\n' "$OVERNIGHT"; echo; }
+    [ -n "$HANDOVER" ] && { printf '%s\n' "$HANDOVER"; echo; }
+    echo "## Phases"
+    echo
+  fi
   echo "| Status | Phase | Detail |"
   echo "|--------|-------|--------|"
   printf '%s' "$PHASES" | while IFS='|' read -r st name detail; do

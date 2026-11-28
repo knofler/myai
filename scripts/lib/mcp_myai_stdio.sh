@@ -86,13 +86,19 @@ if [ -z "$_myai_repo" ]; then
 fi
 case "$_myai_repo" in ''|.|..|*[!A-Za-z0-9._-]*) _myai_repo="" ;; esac
 
-# No gateway → the local server over the same brain (v1 G2 B2): one ≤1 s
-# probe of the gateway's /health at spawn. Up → mcp-remote as before. Down
-# (no Docker, or `myai down`) → scripts/lib/mcp_local_stdio.mjs, which serves
-# the brain-only tools and says so in its initialize instructions; what it
-# writes is what the gateway reads after `myai up`. The choice holds for the
-# session: restart the agent after `myai up` for the full tool set.
-# MYAI_MCP_TRANSPORT=remote|local forces one side (default auto).
+# No gateway → the local server over the same brain (v1 G2 B2). Up →
+# mcp-remote as before. Down (no Docker, `myai down`, or a gateway mid-rebuild)
+# → scripts/lib/mcp_local_stdio.mjs, which serves the brain-only tools.
+#
+# P0 2026-11-27 (mail-7ef9aaf9): this used to be ONE 1 s probe, and the choice
+# held for the whole session — 6 lanes that booted during a 23:54Z gateway
+# outage stayed brain-only (no mail tools) for hours, and a lane cannot run
+# /mcp itself. Now: (1) the spawn probe retries for MYAI_GATEWAY_PROBE_SECS
+# (default 10 s) so a gateway restart doesn't strand the session; (2) in auto
+# mode the local server re-probes /health every ~30 s and, once the gateway
+# answers, proxies to it with the full tool list and emits
+# notifications/tools/list_changed — no agent restart needed.
+# MYAI_MCP_TRANSPORT=remote|local forces one side (local = never upgrades).
 _myai_gateway_up() {
   _myai_health="${MYAI_GATEWAY_MCP_URL%/mcp}/health"
   if command -v curl >/dev/null 2>&1; then
@@ -101,14 +107,32 @@ _myai_gateway_up() {
     node -e 'fetch(process.argv[1],{signal:AbortSignal.timeout(1000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' "$_myai_health" 2>/dev/null
   fi
 }
+# _myai_gateway_wait → 0 as soon as /health answers 200, 1 after
+# MYAI_GATEWAY_PROBE_SECS (0 = a single probe).
+_myai_gateway_wait() {
+  _myai_probe_secs="${MYAI_GATEWAY_PROBE_SECS:-10}"
+  case "$_myai_probe_secs" in ''|*[!0-9]*) _myai_probe_secs=10 ;; esac
+  _myai_probe_end=$((SECONDS + _myai_probe_secs))
+  while :; do
+    if _myai_gateway_up; then return 0; fi
+    [ "$SECONDS" -lt "$_myai_probe_end" ] || return 1
+    sleep 1
+  done
+}
+_myai_reprobe=0
 case "${MYAI_MCP_TRANSPORT:-auto}" in
   local) _myai_local=1 ;;
   remote) _myai_local=0 ;;
-  *) if _myai_gateway_up; then _myai_local=0; else _myai_local=1; fi ;;
+  *) if _myai_gateway_wait; then _myai_local=0; else _myai_local=1; _myai_reprobe=1; fi ;;
 esac
 if [ "$_myai_local" = 1 ]; then
-  echo "myai: no gateway at ${MYAI_GATEWAY_MCP_URL} — offline mode, serving your local brain (brain + recall only). Run \`myai up\` and restart the agent for the full tool set." >&2
-  MYAI_REPO_HINT="$_myai_repo" exec node "$_dir/mcp_local_stdio.mjs"
+  if [ "$_myai_reprobe" = 1 ]; then
+    echo "myai: no gateway at ${MYAI_GATEWAY_MCP_URL} — offline mode, serving your local brain (brain + recall only). The full tool set appears by itself once \`myai up\` brings the gateway back (re-probed every ~30 s)." >&2
+  else
+    echo "myai: MYAI_MCP_TRANSPORT=local — offline mode, serving your local brain (brain + recall only)." >&2
+  fi
+  MYAI_REPO_HINT="$_myai_repo" MYAI_GATEWAY_MCP_URL="$MYAI_GATEWAY_MCP_URL" \
+    MYAI_GATEWAY_REPROBE="$_myai_reprobe" exec node "$_dir/mcp_local_stdio.mjs"
 fi
 
 set -- --header "x-gateway-local-token:${GATEWAY_LOCAL_TOKEN}"

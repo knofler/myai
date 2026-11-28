@@ -24,6 +24,10 @@
 # them. Format: KEY=value lines; # comments; only the keys above are read —
 # the file is parsed, never sourced.
 
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 OPERATOR_DEFAULT_KEYS="MYAI_BRAIN_REMOTE MYAI_GIT_OWNER MYAI_SWARM_LEGACY_ORDER MYAI_PROFILES"
 
 # operator_defaults_file <repo root> → the file to read, or nothing.
@@ -34,7 +38,7 @@ operator_defaults_file() {
     '') ;;
     *) [ -f "$MYAI_OPERATOR_DEFAULTS" ] && printf '%s\n' "$MYAI_OPERATOR_DEFAULTS"; return 0 ;;
   esac
-  for f in "$root/config/operator_defaults.conf" "${MYAI_HOME:-$HOME/.myai}/operator_defaults.conf"; do
+  for f in "$root/config/operator_defaults.conf" "$(myai_state_home)/operator_defaults.conf"; do
     if [ -f "$f" ]; then printf '%s\n' "$f"; return 0; fi
   done
 }

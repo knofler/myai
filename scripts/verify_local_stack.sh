@@ -50,7 +50,13 @@
 # A probe missing its container (down/not running) counts that service DOWN.
 # A service is FRESH only when every one of its configured markers is found.
 #
-# Exit codes: 0 all checked services FRESH · 1 at least one STALE/DOWN ·
+# HEALTH PROBES (2026-11-20): a service with no content marker but a Docker
+# HEALTHCHECK is proven by that check, not by "started": the mail container
+# (myai-mail — lease held AND inbox polled < 2 min) must report `healthy`.
+#   HEALTHY <svc>  · UNHEALTHY <svc> (starting/unhealthy/no healthcheck) · DOWN <svc>
+# VLS_HEALTH_PROBES="svc|container …" overrides the list ("" disables it).
+#
+# Exit codes: 0 all checked services FRESH/HEALTHY · 1 at least one STALE/DOWN/UNHEALTHY ·
 #             2 usage error · 4 Docker daemon unreachable (nothing checked).
 
 set -uo pipefail
@@ -67,6 +73,8 @@ DEFAULT_PROBES=(
   'dashboard|myai-dashboard|/app/.next|P3:"local-cli"|routing default P3->local-cli, post-297e8ffe (dashboard/src/lib/routing-policy.ts)'
   'dashboard|myai-dashboard|/app/.next|metered:!0|metered-model data flag, survives minification unlike isMeteredModel() (dashboard/src/lib/routing-policy.ts)'
 )
+
+HEALTH_PROBES="${VLS_HEALTH_PROBES-mail|myai-mail}"
 
 PROBES_FILE="$ROOT/scripts/verify_local_stack.d/probes.conf"
 EXTRA_PROBES=()
@@ -138,13 +146,20 @@ for probe in "${ALL_PROBES[@]}"; do
   [ "$already" -eq 1 ] || SERVICES+=("$svc")
 done
 
-if [ "${#SERVICES[@]}" -eq 0 ]; then
+# health_wanted → 0 when --service names one of the health-probe services.
+health_wanted() {
+  local hp
+  for hp in $HEALTH_PROBES; do [ "${hp%%|*}" = "$ONLY_SERVICE" ] && return 0; done
+  return 1
+}
+
+if [ "${#SERVICES[@]}" -eq 0 ] && ! { [ -n "$ONLY_SERVICE" ] && health_wanted; }; then
   echo "verify_local_stack: no probes match${ONLY_SERVICE:+ --service $ONLY_SERVICE}" >&2
   exit 2
 fi
 
 OVERALL_RC=0
-for svc in "${SERVICES[@]}"; do
+for svc in ${SERVICES[@]+"${SERVICES[@]}"}; do
   total=0
   pass=0
   down=0
@@ -179,6 +194,23 @@ for svc in "${SERVICES[@]}"; do
   if [ "$QUIET" -eq 0 ] && [ -n "$fail_msgs" ]; then
     printf '      %s\n' "$fail_msgs"
   fi
+done
+
+# container_health <name> → healthy | unhealthy | starting | none | down
+container_health() {
+  container_running "$1" || { echo down; return 0; }
+  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo none
+}
+
+for hp in $HEALTH_PROBES; do
+  h_svc="${hp%%|*}"; h_container="${hp#*|}"
+  [ -n "$ONLY_SERVICE" ] && [ "$h_svc" != "$ONLY_SERVICE" ] && continue
+  h_state="$(container_health "$h_container")"
+  case "$h_state" in
+    healthy) printf 'HEALTHY %-10s (%s: docker healthcheck healthy)\n' "$h_svc" "$h_container" ;;
+    down)    printf 'DOWN  %-10s (container %s not running)\n' "$h_svc" "$h_container"; OVERALL_RC=1 ;;
+    *)       printf 'UNHEALTHY %-10s (%s: health %s)\n' "$h_svc" "$h_container" "$h_state"; OVERALL_RC=1 ;;
+  esac
 done
 
 exit "$OVERALL_RC"

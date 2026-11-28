@@ -36,13 +36,17 @@
 # Dependency-free besides tar/git/find (jq used opportunistically for the
 # manifest cross-check, same fallback discipline as hosted_brain_backup.sh).
 set -uo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_SCRIPT="$HERE/hosted_brain_backup.sh"
 
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 BACKUP_DIR="${HOSTED_BRAIN_BACKUP_DIR:-$MYAI_HOME/hosted-brain-backups}"
 LAST_RUN_FILE="${HOSTED_BRAIN_RESTORE_DRILL_LAST:-$MYAI_HOME/hosted-brain-restore-drill.last}"
 

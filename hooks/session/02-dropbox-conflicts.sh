@@ -28,10 +28,13 @@ fi
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 WS="${MYAI_WORKSPACE_ROOT:-$(dirname "$ROOT")}"
 
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 SCRIPT=""
-for c in "$ROOT/scripts/dropbox_conflicts.sh" "$ROOT/AI/scripts/dropbox_conflicts.sh"; do
-  if [ -f "$c" ]; then SCRIPT="$c"; break; fi
-done
+if command -v fw_script >/dev/null 2>&1; then
+  SCRIPT="$(fw_script dropbox_conflicts.sh 2>/dev/null || true)"
+fi
 
 if [ -z "$SCRIPT" ]; then
   # Legacy path (repo without the framework scripts): list, never delete.

@@ -84,7 +84,7 @@ log ""
 # Safe by construction (MULTI_MACHINE_WORKFLOW.md "Step 2" — originals are
 # always the non-suffixed files): a conflicted-copy or Case-Conflict file is
 # never the only copy of anything.
-log "1/6 Dropbox conflict cleanup..."
+log "1/7 Dropbox conflict cleanup..."
 CONFLICT_FILES="$(find "$REPO_ROOT" \( -name "*conflicted copy*" -o -name "*Case-Conflict*" -o -name "*Case Conflict*" \) 2>/dev/null)"
 CONFLICT_COUNT=0
 if [ -n "$CONFLICT_FILES" ]; then
@@ -106,7 +106,7 @@ fi
 # restore_git_metadata.sh --fleet in dry-run (its default) — NEVER auto-applied
 # here: a wrong remote guess would reset a repo's index against someone else's
 # history, so re-attaching a repo always stays a deliberate, reviewed step.
-log "2/6 Git fleet re-attach check..."
+log "2/7 Git fleet re-attach check..."
 PREFLIGHT_HOOK="$REPO_ROOT/hooks/session/26-git-fleet-preflight.sh"
 RESTORE_SCRIPT="$REPO_ROOT/scripts/restore_git_metadata.sh"
 if [ -x "$PREFLIGHT_HOOK" ] || [ -f "$PREFLIGHT_HOOK" ]; then
@@ -137,7 +137,7 @@ fi
 # to the empty local mongo and split-brain the fleet queue; DEPLOY GUARD).
 # Only ever rebuilds with explicit consent (--rebuild-docker / --yes): this is
 # the slow, resource-spending step, same opt-in convention as runner install.
-log "3/6 Docker stack..."
+log "3/7 Docker stack..."
 IS_WORKSPACE_CLONE=0
 case "$REPO_ROOT" in
   "$HOME"/ci-workspaces/*) IS_WORKSPACE_CLONE=1 ;;
@@ -164,7 +164,7 @@ else
 fi
 
 # ── 4. npm cache / global-prefix workaround ──────────────────────────────────
-log "4/6 npm prefix..."
+log "4/7 npm prefix..."
 NPM_PREFLIGHT="$REPO_ROOT/scripts/npm_prefix_preflight.sh"
 if [ -x "$NPM_PREFLIGHT" ] || [ -f "$NPM_PREFLIGHT" ]; then
   if [ "$APPLY" = 1 ]; then
@@ -193,7 +193,7 @@ fi
 # Never auto-installed without consent (--install-runner / --yes): a headless
 # autonomous worker spends the operator's Claude plan, same rule
 # machine_selfheal.sh already follows for the runner it merely reminds about.
-log "5/6 Runner registration..."
+log "5/7 Runner registration..."
 RUNNER_SCRIPT="$REPO_ROOT/scripts/myai_runner.sh"
 if [ -x "$RUNNER_SCRIPT" ] || [ -f "$RUNNER_SCRIPT" ]; then
   RUNNER_STATUS_OUT="$(bash "$RUNNER_SCRIPT" status 2>/dev/null)"
@@ -226,7 +226,7 @@ fi
 # split-brain guard, brain remote auto-wire, conflicted-copy pre-commit hook).
 # Folding it in here means `setup --machine` is a strict superset of what a
 # normal session start self-heals — nothing to duplicate.
-log "6/6 General self-heal..."
+log "6/7 General self-heal..."
 SELFHEAL="$REPO_ROOT/scripts/machine_selfheal.sh"
 if [ -x "$SELFHEAL" ] || [ -f "$SELFHEAL" ]; then
   SELFHEAL_OUT="$(bash "$SELFHEAL" 2>&1)"
@@ -247,6 +247,30 @@ EOF_WARN
   fi
 else
   note_skip "selfheal: machine_selfheal.sh not found — skipped"
+fi
+
+# ── 7. Per-user paths (machine_paths.sh) ─────────────────────────────────────
+# ~/.myai/.env carries the local gateway's GATEWAY_LOCAL_TOKEN (missing → 401s
+# and a duplicate standalone stack), and no shell rc exports MYAI_HOME as the
+# framework checkout (MYAI_HOME is the per-user state dir; the framework is
+# MYAI_FRAMEWORK_DIR). Both idempotent; the rc is backed up before any edit.
+log "7/7 Per-user paths..."
+MP_SCRIPT="$REPO_ROOT/scripts/machine_paths.sh"
+if [ -f "$MP_SCRIPT" ]; then
+  MP_OUT="$(bash "$MP_SCRIPT" "$([ "$APPLY" = 1 ] && echo apply || echo check)" 2>/dev/null)"
+  while IFS="$(printf '\t')" read -r mp_status mp_name mp_detail; do
+    [ -n "$mp_name" ] || continue
+    case "$mp_status" in
+      OK)    note_ok "$mp_name: $mp_detail" ;;
+      FIXED) note_fixed "$mp_name: $mp_detail" ;;
+      SKIP)  note_skip "$mp_name: $mp_detail" ;;
+      *)     note_needs "$mp_name: $mp_detail" ;;
+    esac
+  done <<EOF_MP
+$MP_OUT
+EOF_MP
+else
+  note_skip "paths: machine_paths.sh not found — skipped"
 fi
 
 # ── report ────────────────────────────────────────────────────────────────────

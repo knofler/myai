@@ -17,6 +17,14 @@
 #   • any other session, while a valid lease exists → one line naming the
 #     master and its address, so a session started after the announcement
 #     still knows where to report; no lease → silent.
+#   • THE RULE (operator 2026-11-21; decider = personal since 2026-11-23,
+#     mail-af082e12): the decider (config/swarm_roles.txt) holds swarm-coordinator.
+#     A decider session takes it — from the router (a daemon holder must never
+#     have it), from a failover tech session, or from nobody — and starts the
+#     token-free `swarm_master.sh hold-loop <pid>` (detached, zero model calls)
+#     that keeps it while the decider idles. The doorway lane arms NO mail
+#     watcher: myai-mail carries the mail on its own mail-router:<host> lease.
+#     It never takes it from ANOTHER live decider session (no flapping). Tests: SWARM_HOLD_LOOP=0.
 #
 # Skipped in runner fires and per-task workspaces (ci-workspaces, git and lane
 # worktrees — workers, never the master). Best-effort, always exit 0; the
@@ -34,10 +42,13 @@ case "$ROOT" in
   "$WS_ROOT"/*|*"/.worktrees/"*|"${LANE_WT_ROOT:-$HOME/.myai/worktrees}"/*) exit 0 ;;
 esac
 
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
 SM=""
-for cand in "$ROOT/scripts/swarm_master.sh" "$ROOT/AI/scripts/swarm_master.sh"; do
-  [ -f "$cand" ] && { SM="$cand"; break; }
-done
+if command -v fw_script >/dev/null 2>&1; then
+  SM="$(fw_script swarm_master.sh 2>/dev/null || true)"
+fi
 [ -n "$SM" ] || exit 0
 
 export KL_TIMEOUT="${KL_TIMEOUT:-4}"
@@ -64,10 +75,31 @@ _announce_once() {
   return 0
 }
 
-if ! smc_is_master_session "$(sm_lane)" "$(_lanes_repo_of "$ROOT" 2>/dev/null)"; then
+# Every display names the decider as master and the router as comms (shr_master_display).
+_master_line() {
+  local _h _l _to
+  _h="${L_HOLDER%%/*}"; _l="$(printf '%s' "$L_HOLDER" | cut -d/ -f2)"
+  _to="$_h/$_l (alias $_h/coordinator)"
+  if shr_is_daemon_holder "$L_HOLDER"; then _to="$_h/coordinator"; fi
+  printf '%s\n' "${G}SWARM MASTER${R} ($_h) — ${B}$(shr_master_display "$L_HOLDER")${R} — send reports, blockers and merge-go to $_to, never to another worker; heavy work goes to $_h/$(shr_heavy_lane)"
+}
+
+# _start_hold_loop — the decider's token-free badge keeper, detached, one per pid.
+_start_hold_loop() {
+  [ "${SWARM_HOLD_LOOP:-1}" = 0 ] && return 0
+  nohup bash "$SM" hold-loop "$(sm_pid)" >/dev/null 2>&1 &
+  return 0
+}
+
+IS_DEC=0
+[ "$(sm_lane)" = "$(shr_decider_lane)" ] && IS_DEC=1
+
+# The router (a daemon lane) never takes the badge.
+if shr_lane_blocked "$(sm_lane)"; then exit 0; fi
+
+if [ "$IS_DEC" = 0 ] && ! smc_is_master_session "$(sm_lane)" "$(_lanes_repo_of "$ROOT" 2>/dev/null)"; then
   if sm_read_lease && [ "$L_PRESENT" = yes ] && [ "$L_STALE" = false ] && [ -n "$L_HOLDER" ]; then
-    _h="${L_HOLDER%%/*}"; _l="$(printf '%s' "$L_HOLDER" | cut -d/ -f2)"
-    printf '%s\n' "${G}SWARM MASTER${R}: ${B}$_l${R} ($_h) is the swarm master — send reports, blockers and merge-go to $_h/$_l (alias $_h/coordinator), never to another worker"
+    _master_line
   fi
   exit 0
 fi
@@ -76,6 +108,24 @@ fi
 if sm_read_lease && [ "$L_PRESENT" = yes ] && [ "$L_STALE" = false ] && [ "$L_HOLDER" = "$(sm_holder)" ]; then
   printf '%s\n' "${G}SWARM MASTER${R}: this session ($(sm_holder)) already holds $(sm_key)"
   _announce_once "${L_EPOCH:-1}"
+  [ "$IS_DEC" = 1 ] && _start_hold_loop
+  exit 0
+fi
+
+# A valid NON-SESSION holder (the router) breaks the rule — it is taken over
+# below (its "pid" is a container id, so the live-session test never spares it).
+
+# A second master-lane session (a phone doorway, a background spare, a new tab)
+# must not steal the lease from a master session that is still alive on this
+# Mac: that force-take bumped the epoch 1→2→3 inside 13 minutes on 2026-10-29
+# and re-mailed every repo each time. Only a dead (or non-session) holder, or a
+# stale lease, is taken over.
+# The decider outranks a live failover holder: it only spares another decider session.
+if [ "$L_PRESENT" = yes ] && [ "$L_STALE" = false ] && [ -n "$L_HOLDER" ] \
+   && ! shr_is_daemon_holder "$L_HOLDER" \
+   && { [ "$IS_DEC" = 0 ] || [ "$(kl_holder_lane "$L_HOLDER")" = "$(sm_lane)" ]; } \
+   && [ "${L_HOLDER%%/*}" = "$(sm_host)" ] && sm_session_alive "${L_HOLDER##*/}"; then
+  printf '%s\n' "${G}SWARM MASTER${R}: $L_HOLDER (a live session on this Mac) already holds $(sm_key) (epoch ${L_EPOCH:-?}) — not taking it over. 'swarm master take --force' is the manual handback."
   exit 0
 fi
 
@@ -85,7 +135,16 @@ if [ "$RC" = 0 ]; then
   mkdir -p "$SWARM_DIR" 2>/dev/null; : > "$SWARM_DIR/announced.$(sm_host).$(sm_pid).$(sm_state_get epoch)" 2>/dev/null
   printf '%s\n' "${G}SWARM MASTER${R}: you are this device's configured master — took $(sm_key) yourself"
   printf '%s\n' "$OUT" | sed 's/^/  /'
-  printf '  %s\n' "Arm the mail watcher now: bash $(dirname "$SM")/mail_watch.sh (run_in_background) — the PreToolUse hook repeats this until it runs."
+  if [ "$IS_DEC" = 1 ]; then
+    _start_hold_loop
+    if command -v opn_doorway >/dev/null 2>&1 && [ "$(sm_lane)" = "$(opn_doorway)" ]; then
+      printf '  %s\n' "A token-free hold-loop keeps the badge while you idle; myai-mail carries the mail — arm no mail watcher."
+    else
+      printf '  %s\n' "A token-free hold-loop keeps the badge while you idle. You may arm the mail watcher (batched wakes): bash $(dirname "$SM")/mail_watch.sh (run_in_background)."
+    fi
+  else
+    printf '  %s\n' "Arm the mail watcher now: bash $(dirname "$SM")/mail_watch.sh (run_in_background) — the PreToolUse hook repeats this until it runs."
+  fi
 else
   printf '%s\n' "${RED}SWARM MASTER: could not take $(sm_key)${R} (rc $RC):"
   printf '%s\n' "$OUT" | sed 's/^/  /'

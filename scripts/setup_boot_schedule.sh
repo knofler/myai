@@ -18,10 +18,10 @@
 # config and the installed plist disagree, so editing the config on EITHER Mac
 # is the only step; each Mac installs its own agent on its next session.
 #
-# PROFILE: CLAUDE_CONFIG_DIR is pinned to the swarm MASTER's profile
-# (swarm_roles.sh role_master_lane: ~/.myai/swarm/master.<host> lane=, else
-# `default` = ~/.claude; operator directive 2026-09-21: the boot runs as the
-# master on every Mac). The boot never launches `claude` itself, so this only
+# PROFILE: CLAUDE_CONFIG_DIR is pinned to the doorway lane (swarm_roles.sh
+# role_doorway_lane: the master's lane while it is a Claude profile; under
+# Option B the master is the myai-mail daemon, so the decider, doorway; else
+# `default` = ~/.claude; operator directive 2026-09-21 + 2026-11-20). The boot never launches `claude` itself, so this only
 # decides which profile's hooks and settings any helper it calls resolves
 # against. Override: --profile <name> (~/.claude-<name>; `default` = ~/.claude).
 #
@@ -120,7 +120,7 @@ HOUR=8
 MINUTE=0
 # shellcheck source=scripts/lib/swarm_roles.sh
 . "$SCRIPT_DIR/lib/swarm_roles.sh"
-PROFILE="${BOOT_CLAUDE_PROFILE:-$(role_master_lane)}"
+PROFILE="${BOOT_CLAUDE_PROFILE:-$(role_doorway_lane)}"
 ACTION=install
 HOST="${BOOT_HOST_OVERRIDE:-$(hostname -s 2>/dev/null || echo unknown)}"   # override: tests only
 
@@ -186,7 +186,7 @@ PLIST_HEAD
     <dict>
         <key>PATH</key><string>$HOME/.local/bin:$HOME/.docker/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>CLAUDE_CONFIG_DIR</key><string>$CONFIG_DIR</string>
-        <key>MYAI_HOME</key><string>$ROOT</string>
+        <key>MYAI_FRAMEWORK_DIR</key><string>$ROOT</string>
     </dict>
 </dict>
 </plist>

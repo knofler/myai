@@ -19,10 +19,22 @@ set +e
 # so trimming no longer depends on which keyword got typed.
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-if [ -f "$ROOT/scripts/rotate_state.sh" ]; then
-  SCRIPT="$ROOT/scripts/rotate_state.sh"
-elif [ -f "$ROOT/AI/scripts/rotate_state.sh" ]; then
-  SCRIPT="$ROOT/AI/scripts/rotate_state.sh"
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+SCRIPT=""
+if command -v fw_script >/dev/null 2>&1; then
+  SCRIPT="$(fw_script rotate_state.sh 2>/dev/null || true)"
+fi
+[ -n "$SCRIPT" ] && [ -f "$SCRIPT" ] || exit 0
+
+# The package's rotate_state.sh must rotate THIS repo's state, not the
+# package's own (ADR-041 regression): the master keeps state/ at its root, a
+# managed repo under AI/state. No state dir -> nothing to guard.
+if [ -d "$ROOT/state" ]; then
+  STATE_ROOT="$ROOT"
+elif [ -d "$ROOT/AI/state" ]; then
+  STATE_ROOT="$ROOT/AI"
 else
   exit 0
 fi
@@ -36,7 +48,7 @@ elif command -v gtimeout >/dev/null 2>&1; then
   TIMEOUT_BIN="gtimeout 15"
 fi
 
-OUT=$(cd "$ROOT" && $TIMEOUT_BIN bash "$SCRIPT" 2>&1)
+OUT=$(cd "$ROOT" && ROTATE_REPO_DIR="$STATE_ROOT" $TIMEOUT_BIN bash "$SCRIPT" 2>&1)
 RC=$?
 if [ $RC -ne 0 ]; then
   echo "State Size Guard: rotate_state.sh failed (exit $RC) — check manually"

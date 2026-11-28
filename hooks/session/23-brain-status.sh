@@ -21,6 +21,7 @@ URL="http://localhost:${PORT}/mcp"
 if [ -n "$NO_COLOR" ]; then B='' R='' G='' C='' Y='' D=''
 else B=$'\033[1m'; R=$'\033[0m'; G=$'\033[1;38;5;208m'; C=$'\033[1;36m'; Y=$'\033[1;33m'; D=$'\033[2m'; fi
 
+# shellcheck disable=SC2034  # verifies git repo precondition
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
     # Real precondition failure (missing/broken .git), not "gateway down" —
     # see hooks/session/17-schedule-status.sh for the incident this pattern
@@ -31,9 +32,13 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
 
 # Host→gateway calls MUST carry x-gateway-local-token (enforce=true 401s the
 # Docker bridge IP otherwise). Same convention as 17-schedule-status.sh.
-for _gwlib in "$ROOT/scripts/lib/gateway.sh" "$ROOT/AI/scripts/lib/gateway.sh"; do
-    [ -f "$_gwlib" ] && . "$_gwlib" && break
-done
+_FW_RES="${MYAI_LIB_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd)/scripts/lib}/framework_resolve.sh"
+# shellcheck source=/dev/null
+[ -f "$_FW_RES" ] && . "$_FW_RES"
+_gwlib=""
+if command -v fw_lib >/dev/null 2>&1; then _gwlib="$(fw_lib gateway.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_gwlib" ] && [ -f "$_gwlib" ] && . "$_gwlib"
 GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
 
 body=$(curl -sf -m 4 -X POST "$URL" -H 'content-type: application/json' \
@@ -172,9 +177,10 @@ printf '%s\n' "$body"
 # — the failure mode that rode 7 sessions unresolved and cost a whole session
 # re-deriving settled policy. Name it, and only when it is actually wrong: on
 # the happy path this prints nothing, so the banner keeps its 3-line budget.
-for _brainlib in "$ROOT/scripts/lib/brain.sh" "$ROOT/AI/scripts/lib/brain.sh"; do
-    [ -f "$_brainlib" ] && . "$_brainlib" && break
-done
+_brainlib=""
+if command -v fw_lib >/dev/null 2>&1; then _brainlib="$(fw_lib brain.sh 2>/dev/null || true)"; fi
+# shellcheck source=/dev/null
+[ -n "$_brainlib" ] && [ -f "$_brainlib" ] && . "$_brainlib"
 if command -v brain_last_anchor >/dev/null 2>&1; then
     _ns=$(brain_repo_name 2>/dev/null)
     if [ -n "$_ns" ] && [ -z "$(brain_last_anchor "$_ns" 2>/dev/null)" ]; then

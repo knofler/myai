@@ -12,6 +12,8 @@
 // Inline SVG, not <img>: it needs no extra request, scales crisply at any DPR,
 // and inherits the page's colour transitions.
 
+import { PWA_ICONS } from '@/lib/pwa';
+
 interface BrandMarkProps {
   /** Badge edge length in px. The wordmark scales with it. */
   size?: number;
@@ -23,50 +25,19 @@ interface BrandMarkProps {
 export function BrandMark({ size = 28, withWordmark = false, className }: BrandMarkProps) {
   return (
     <span className={`inline-flex items-center gap-2 ${className ?? ''}`}>
-      <svg
+      {/* The vermilion myAI mark: the SAME image as the home-screen icon (operator, 10 Nov 2026:
+          the old coral "m" tile read as a different app). Decorative: every call site wraps this
+          in a link that already carries an accessible name. */}
+      {/* eslint-disable-next-line @next/next/no-img-element -- a 180px PNG shown at 26-30px; next/image adds nothing */}
+      <img
+        src={PWA_ICONS.touch}
         width={size}
         height={size}
-        viewBox="0 0 48 48"
-        // Decorative: every call site wraps this in a link that already carries
-        // an accessible name ("Mission Control").
+        alt=""
         aria-hidden="true"
-        focusable="false"
-        className="shrink-0"
-      >
-        <defs>
-          {/* A single shared gradient id is safe here — every instance defines
-              an identical stop list, so a duplicate resolves to the same paint. */}
-          {/* Token-driven, never hex: --brand-orange is the single source of
-              truth (design-tokens.test.ts enforces no hex outside theme.ts),
-              and color-mix derives the highlight/shadow ends so the mark
-              re-themes with the palette instead of drifting from it. */}
-          <linearGradient id="myai-mark-bg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="color-mix(in srgb, rgb(var(--brand-orange)) 82%, white)" />
-            <stop offset="0.55" stopColor="rgb(var(--brand-orange))" />
-            <stop offset="1" stopColor="color-mix(in srgb, rgb(var(--brand-orange)) 72%, black)" />
-          </linearGradient>
-          <linearGradient id="myai-mark-fg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="rgb(var(--text-primary))" />
-            <stop offset="1" stopColor="color-mix(in srgb, rgb(var(--text-primary)) 88%, rgb(var(--brand-orange)))" />
-          </linearGradient>
-        </defs>
-        {/* Dark plate behind the gradient, as in icon.svg — it keeps the mark
-            legible on both the canvas and a light print/export background. */}
-        <rect width="48" height="48" rx="13" fill="rgb(var(--bg-page))" />
-        <rect x="3" y="3" width="42" height="42" rx="11" fill="url(#myai-mark-bg)" />
-        <text
-          x="24"
-          y="31"
-          textAnchor="middle"
-          fontFamily="ui-rounded, -apple-system, system-ui, sans-serif"
-          fontSize="22"
-          fontWeight="800"
-          letterSpacing="-1.2"
-          fill="url(#myai-mark-fg)"
-        >
-          m
-        </text>
-      </svg>
+        decoding="async"
+        className="shrink-0 rounded-[22%]"
+      />
       {withWordmark && (
         <span
           className="text-lg font-bold leading-none tracking-tight text-brand-orange"

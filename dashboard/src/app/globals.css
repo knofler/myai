@@ -15,6 +15,11 @@
    is visibly dimmer AND smaller (`text-meta` + --text-secondary); muted is
    labels/timestamps only (`text-label` + --text-muted). */
 @theme {
+  /* Plans pages (app/plans): the reference plan look — a display serif for
+     headings, mono labels (plan/visual/cairn-plan.html). The app loads no web
+     fonts (its CSP allows none), so these are system stacks. */
+  --font-plan-display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --font-plan-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --text-title: 2rem;                 /* 32px — page title, one per screen */
   --text-title--line-height: 2.375rem; /* 38px */
   --text-hero: 3rem;                  /* 48px — the single hero number on a screen */
@@ -257,6 +262,8 @@ body::before {
 
 /* Never let anything force the page wider than the viewport on phones. */
 html, body { max-width: 100%; overflow-x: hidden; }
+/* Anchors and focus scrolling land clear of the sticky top bar and the phone bottom bar. */
+html { scroll-padding-top: calc(6.5rem + env(safe-area-inset-top)); scroll-padding-bottom: calc(6rem + env(safe-area-inset-bottom)); }
 
 /* Momentum-scroll containment (P4) — without this, scrolling an overlay
    (mobile drawer, "More" sheet, detail panel) to its end lets the gesture
@@ -365,9 +372,11 @@ html { overscroll-behavior-y: contain; }
   .card-table td.m-title > * { max-width: 100% !important; }
 }
 
-/* Give page content room above the mobile bottom tab bar. */
+/* Give page content room above the mobile bottom tab bar AND the raised [+] button, plus the
+   home-indicator inset when installed on an iPhone (operator, 10 Nov 2026: the last card sat under
+   the bar). */
 @media (max-width: 767px) {
-  main { padding-bottom: 5rem !important; }
+  main { padding-bottom: calc(7.5rem + env(safe-area-inset-bottom)) !important; }
 }
 
 /* Notification toast slide-in (REALTIME_NOTIFICATIONS Phase 5). */

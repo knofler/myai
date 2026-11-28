@@ -17,11 +17,12 @@
  */
 import { useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { safeNext } from '@/lib/safe-next';
 
 function OperatorLoginForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = params.get('next') || '/';
+  const next = safeNext(params.get('next')); // same-origin path only (lib/safe-next.ts)
 
   const [user, setUser] = useState('');
   const [password, setPassword] = useState('');

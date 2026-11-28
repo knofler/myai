@@ -23,11 +23,15 @@
 #   $MYAI_HOME       config home           (default ~/.myai)
 #   $MYAI_BRAIN_DIR → $MYAI_HOME/brain.path → $MYAI_HOME/brain   (brain repo)
 set -euo pipefail
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib/brain.sh
 if ! . "$HERE/lib/brain.sh" 2>/dev/null; then
-  brain_home() { printf '%s\n' "${MYAI_HOME:-$HOME/.myai}"; }
+  brain_home() { printf '%s\n' "$(myai_state_home)"; }
   brain_dir() {
     if [ -n "${MYAI_BRAIN_DIR:-}" ]; then printf '%s\n' "$MYAI_BRAIN_DIR"; return 0; fi
     local ptr; ptr="$(brain_home)/brain.path"

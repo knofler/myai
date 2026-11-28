@@ -3241,7 +3241,7 @@ export function createHttpServer() {
   app.post('/api/tasks', async (req: Request, res: Response) => {
     try {
       if (enforceRbac(req, res, 'work')) return; // RBAC: task creation is `work` (ADR-013 §3)
-      const { repo, title, description, priority, assignedAgent, recommendedModel, source, sourceId, notes, dependsOn } = req.body ?? {};
+      const { repo, title, description, priority, assignedAgent, recommendedModel, jobClass, source, sourceId, notes, dependsOn } = req.body ?? {};
       if (!repo || !title) return res.status(400).json({ error: 'repo and title required' });
       if (dependsOn !== undefined && !Array.isArray(dependsOn)) {
         return res.status(400).json({ error: 'dependsOn must be an array of taskIds' });
@@ -3265,7 +3265,7 @@ export function createHttpServer() {
       } catch {
         /* no/invalid JWT — unattributed task */
       }
-      const task = await createTask(ctx.tenantId, { repo, title, description, priority, assignedAgent, recommendedModel, source, sourceId, notes, requestedByUserId, dependsOn });
+      const task = await createTask(ctx.tenantId, { repo, title, description, priority, assignedAgent, recommendedModel, jobClass, source, sourceId, notes, requestedByUserId, dependsOn });
       res.status(201).json(task);
     } catch (err) {
       if (err instanceof EntitlementError) {
@@ -3284,7 +3284,7 @@ export function createHttpServer() {
   app.patch('/api/tasks/:id', async (req: Request, res: Response) => {
     try {
       if (enforceRbac(req, res, 'work')) return; // RBAC: task update is `work` (ADR-013 §3)
-      const { repo, status, priority, assignedAgent, recommendedModel, prUrl, notes, telegramMessageId, supersededBy, operatorAuthorized, dependsOn } = req.body ?? {};
+      const { repo, status, priority, assignedAgent, recommendedModel, jobClass, prUrl, notes, telegramMessageId, supersededBy, operatorAuthorized, dependsOn } = req.body ?? {};
       if (dependsOn !== undefined && !Array.isArray(dependsOn)) {
         return res.status(400).json({ error: 'dependsOn must be an array of taskIds' });
       }
@@ -3295,6 +3295,7 @@ export function createHttpServer() {
         priority,
         assignedAgent,
         recommendedModel,
+        jobClass,
         prUrl,
         notes,
         telegramMessageId,

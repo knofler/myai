@@ -5,13 +5,19 @@
 // hour underneath. All geometry comes from lib/swarm-control.ts
 // hourlyTimeline(); this file only draws it.
 //
-// On a phone the grid scrolls sideways inside its own box (never the page). A
-// visually hidden list repeats every mark in time order for screen readers.
+// On a phone the grid fits the width instead of scrolling (a 36rem scroller
+// showed ~2 of the day's hours at 390px): the scale compresses, and past
+// PHONE_LABELS hours every other hour/merge label is dropped so they never
+// collide. From sm up the grid keeps its 36rem floor. A visually hidden list
+// repeats every mark in time order for screen readers.
 
 import { cn } from '@/lib/utils';
 import { sydneyTime, type HourlyTimeline as Timeline, type TimelineMark } from '@/lib/swarm-control';
 
-const LANE_COL = 'grid grid-cols-[5rem_minmax(0,1fr)] items-center';
+const LANE_COL = 'grid grid-cols-[4rem_minmax(0,1fr)] items-center sm:grid-cols-[5rem_minmax(0,1fr)]';
+
+/** Hour labels that fit a 390px phone's grid column before they collide. */
+const PHONE_LABELS = 7;
 
 function Mark({ m }: { m: TimelineMark }) {
   const title = `${sydneyTime(m.t)} · ${m.label}`;
@@ -48,6 +54,8 @@ function Mark({ m }: { m: TimelineMark }) {
 }
 
 export function HourlyTimeline({ timeline, merged, day }: { timeline: Timeline; merged: number; day: string }) {
+  // Phone only: thin the hour and per-hour labels when there are too many.
+  const thin = (i: number) => timeline.hours.length > PHONE_LABELS && i % 2 === 1 && 'max-sm:hidden';
   const marks = timeline.rows
     .flatMap((r) => r.marks.map((m) => ({ lane: r.lane, m })))
     .sort((a, b) => a.m.t.localeCompare(b.m.t));
@@ -64,12 +72,12 @@ export function HourlyTimeline({ timeline, merged, day }: { timeline: Timeline; 
       </div>
 
       <div className="overflow-x-auto rounded-[var(--radius)] border border-[rgb(var(--border-subtle))] bg-[rgb(var(--bg-raised))] p-4">
-        <div className="min-w-[36rem]" aria-hidden="true">
+        <div className="min-w-0 sm:min-w-[36rem]" aria-hidden="true">
           <div className={LANE_COL}>
             <span />
             <div className="relative h-4 font-mono text-label tabular-nums text-[rgb(var(--text-muted))]">
-              {timeline.hours.map((h) => (
-                <span key={h.left} className="absolute -translate-x-1/2" style={{ left: `${h.left}%` }}>
+              {timeline.hours.map((h, i) => (
+                <span key={h.left} className={cn('absolute -translate-x-1/2', thin(i))} style={{ left: `${h.left}%` }}>
                   {h.label}
                 </span>
               ))}
@@ -96,11 +104,12 @@ export function HourlyTimeline({ timeline, merged, day }: { timeline: Timeline; 
           <div className={cn(LANE_COL, 'border-t border-[rgb(var(--border-subtle))] pt-2')}>
             <span className="text-label text-[rgb(var(--text-muted))]">merged</span>
             <div className="relative h-5 font-mono text-label tabular-nums">
-              {timeline.perHour.map((h) => (
+              {timeline.perHour.map((h, i) => (
                 <span
                   key={h.left}
                   className={cn(
                     'absolute -translate-x-1/2',
+                    timeline.perHour.length > PHONE_LABELS && i % 2 === 1 && 'max-sm:hidden',
                     h.merges > 0 ? 'font-semibold text-[rgb(var(--text-primary))]' : 'text-[rgb(var(--text-muted))]',
                   )}
                   style={{ left: `${h.left}%` }}

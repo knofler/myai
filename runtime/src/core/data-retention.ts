@@ -10,6 +10,7 @@
  *   - PlanDay   (terminal state only: done)              — PLAN_RETENTION_DAYS, default 180
  *   - TrashEntry (soft-deleted tasks/plans, trash-bin.ts) — TRASH_RETENTION_DAYS, default 30
  *   - Audit log (day-files, audit-log.ts)                — AUDIT_RETENTION_DAYS, default 400
+ *   - Notification history (the app's bell + list)        — NOTIFICATION_RETENTION_DAYS, default 30
  *
  * Legal hold: a tenant flagged `Tenant.legalHold=true` (support/operator
  * toggle, see shared/db.ts) is excluded from every collection's purge —
@@ -30,7 +31,7 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { PlanDayModel, TaskModel, TenantModel } from '../shared/db.js';
+import { NotificationModel, PlanDayModel, TaskModel, TenantModel } from '../shared/db.js';
 import { auditDir } from './audit-log.js';
 import { purgeExpiredTrash } from './trash-bin.js';
 import { createChildLogger } from '../shared/logger.js';
@@ -40,6 +41,8 @@ const log = createChildLogger({ module: 'data-retention' });
 export const TASK_RETENTION_DAYS = Number(process.env.TASK_RETENTION_DAYS) || 90;
 export const PLAN_RETENTION_DAYS = Number(process.env.PLAN_RETENTION_DAYS) || 180;
 export const AUDIT_RETENTION_DAYS = Number(process.env.AUDIT_RETENTION_DAYS) || 400;
+/** Notification history is a feed, not a record (coordinator 2026-10-28: 30 days). */
+export const NOTIFICATION_RETENTION_DAYS = Number(process.env.NOTIFICATION_RETENTION_DAYS) || 30;
 
 const DAY_MS = 86_400_000;
 
@@ -52,6 +55,7 @@ export interface RetentionPurgeResult {
   trashEntriesDeleted: number;
   auditFilesDeleted: number;
   auditLinesRedacted: number;
+  notificationsDeleted: number;
   heldTenants: string[];
 }
 
@@ -94,6 +98,13 @@ export async function runRetentionPurge(
   const auditCutoff = new Date(now.getTime() - AUDIT_RETENTION_DAYS * DAY_MS);
   const audit = purgeAuditLog(auditCutoff, held, env);
 
+  // tenant-ok: a system-wide retention sweep across every tenant (legal-hold
+  // tenants excluded via `exclude`), same as the Task/PlanDay purges above.
+  const notifCutoff = new Date(now.getTime() - NOTIFICATION_RETENTION_DAYS * DAY_MS);
+  const notifRes = NotificationModel
+    ? await NotificationModel.deleteMany({ ...exclude, sentAt: { $lt: notifCutoff } })
+    : { deletedCount: 0 };
+
   const result: RetentionPurgeResult = {
     ranAt: now,
     tasksDeleted: taskRes.deletedCount ?? 0,
@@ -101,6 +112,7 @@ export async function runRetentionPurge(
     trashEntriesDeleted: trashDeleted,
     auditFilesDeleted: audit.filesDeleted,
     auditLinesRedacted: audit.linesRedacted,
+    notificationsDeleted: notifRes.deletedCount ?? 0,
     heldTenants: held,
   };
 

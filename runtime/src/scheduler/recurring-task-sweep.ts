@@ -14,6 +14,7 @@
  * slow week can never pile up five identical "nightly maintenance" tasks.
  * Only done/dead_letter release the next enqueue. 'stack' always enqueues.
  */
+import { captureFromRecurringFire, recordCaptures } from '../workstreams/capture.js';
 import {
   findDueRecurringTasks, recordFireResult,
 } from '../tasks/recurring-task-store.js';
@@ -97,6 +98,7 @@ export async function fireRecurringTask(
       priority: rt.priority,
       assignedAgent: rt.assignedAgent,
       recommendedModel: rt.recommendedModel,
+      jobClass: rt.jobClass,
       notes: rt.notes,
       source: 'scheduler',
       sourceId: rt.recurringId,
@@ -109,6 +111,8 @@ export async function fireRecurringTask(
       firedAt: now,
     });
     log.info({ recurringId: rt.recurringId, taskId: task.taskId, repo: rt.repo }, 'Recurring task enqueued');
+    // Workstreams: the recurring job's card shows it ran (fire-and-forget).
+    recordCaptures(rt.tenantId, [captureFromRecurringFire(rt, task.taskId)]);
     return 'enqueued';
   } catch (err) {
     log.error({ recurringId: rt.recurringId, err }, 'Recurring enqueue threw');

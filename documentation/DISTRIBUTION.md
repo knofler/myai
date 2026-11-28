@@ -78,7 +78,7 @@ many surfaces, not a fork or a separate package.
 
 ```bash
 # 1. Add the marketplace (one-time — points at the public mirror repo)
-claude plugin marketplace add knofler/myai
+claude plugin marketplace add <owner>/myai
 
 # 2. Install the bundle(s) you want
 claude plugin install myai-brain@ai-management
@@ -89,7 +89,7 @@ claude plugin install myai-blueprint@ai-management
 Or from inside a running Claude Code session:
 
 ```
-/plugin marketplace add knofler/myai
+/plugin marketplace add <owner>/myai
 /plugin install myai-brain@ai-management
 ```
 

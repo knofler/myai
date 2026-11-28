@@ -1,0 +1,16 @@
+# license_allowlist.txt — reviewed per-repo extensions to the embedded
+# permissive allowlist in scripts/dependency_scan.sh (SPDX ids or
+# package:<name> pins, one per line, `#` comments). Every entry here is a
+# deliberate, documented review decision — never add one just to silence the
+# gate. Reviewed 2026-08-25 (task-e1ecb865).
+
+# sharp's prebuilt libvips shared libraries (@img/sharp-libvips-*) in the
+# dashboard image pipeline are LGPL-3.0-or-later, consumed via DYNAMIC
+# linking only — LGPL linking terms are satisfied; no copyleft reach into
+# this codebase.
+LGPL-3.0-or-later
+
+# flatbuffers@1.x (transitive via @xenova/transformers) ships broken license
+# metadata ("SEE LICENSE IN LICENSE.txt"); the bundled LICENSE.txt is
+# Apache-2.0 (github.com/google/flatbuffers).
+package:flatbuffers

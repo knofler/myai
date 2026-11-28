@@ -9,6 +9,14 @@
 // on purpose. connect-src also allows the gateway URLs the browser calls
 // directly (apps/repo-health.tsx, developers/page.tsx).
 // Framing is SAMEORIGIN, not DENY: /tour embeds its own /tour/*.html pages.
+//
+// One exception, on purpose: /api/plan-frames/* (Plans pages, 2026-10-28)
+// serve self-contained HTML plans and mermaid diagrams to <iframe sandbox>.
+// They get frameHeaders() instead — a sandboxed CSP (no same-origin, so no
+// cookies, storage or DOM access to the app) that may load the pinned CDN and
+// Google Fonts. The app's own policy is unchanged: no third-party script ever
+// runs under this origin.
+import { FRAME_HEADER_CSP } from './plan-frame';
 
 type Env = Record<string, string | undefined>;
 
@@ -55,5 +63,15 @@ export function securityHeaders(env: Env = process.env): { key: string; value: s
     // Browsers ignore HSTS over plain http, so local http://localhost is
     // unaffected; on an https deployment it pins https for a year.
     { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
+  ];
+}
+
+/** For /api/plan-frames/* only — overrides the same keys from securityHeaders() (next.config.ts lists it after). */
+export function frameHeaders(): { key: string; value: string }[] {
+  return [
+    { key: 'Content-Security-Policy', value: FRAME_HEADER_CSP },
+    { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+    { key: 'X-Content-Type-Options', value: 'nosniff' },
+    { key: 'Referrer-Policy', value: 'no-referrer' },
   ];
 }

@@ -33,6 +33,10 @@
 
 # ── probes ────────────────────────────────────────────────────────────────────
 
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 docker_gate_os() {
   if [ -n "${MYAI_DOCKER_GATE_OS:-}" ]; then printf '%s\n' "$MYAI_DOCKER_GATE_OS"; return 0; fi
   case "$(uname -s 2>/dev/null)" in
@@ -61,7 +65,7 @@ docker_gate_state() {
   echo ok
 }
 
-docker_gate_marker() { printf '%s\n' "${MYAI_HOME:-$HOME/.myai}/docker-pending"; }
+docker_gate_marker() { printf '%s\n' "$(myai_state_home)/docker-pending"; }
 
 # ── words ─────────────────────────────────────────────────────────────────────
 
@@ -157,7 +161,7 @@ docker_gate_mark_pending() {
   local m; m="$(docker_gate_marker)"
   mkdir -p "$(dirname "$m")" 2>/dev/null && date -u +%Y-%m-%dT%H:%M:%SZ > "$m" 2>/dev/null || true
 }
-docker_gate_clear_pending() { rm -f "$(docker_gate_marker)" 2>/dev/null || true; }
+docker_gate_clear_pending() { rm -f "$(docker_gate_marker)" "$(docker_gate_marker).shown" 2>/dev/null || true; }
 
 # docker_gate_pending_check — called by bin/myai.cjs on the next command after
 # a setup that finished without Docker. Still missing → one-line reminder;
@@ -167,8 +171,18 @@ docker_gate_pending_check() {
   local state; state="$(docker_gate_state)"
   if [ "$state" = ok ]; then
     docker_gate_clear_pending
+    rm -f "$(docker_gate_marker).shown" 2>/dev/null || true
     echo "myai: Docker is up now — run 'myai up' to start your myAI stack." >&2
   else
+    # Still missing: remind at most once per DOCKER_REMINDER_EVERY seconds
+    # (default a day), not before every command (G2 F7) — a no-Docker user
+    # can use the brain all day without the stack.
+    local shown now last
+    shown="$(docker_gate_marker).shown"
+    now="$(date +%s)"; last="$(cat "$shown" 2>/dev/null || echo 0)"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ $((now - last)) -ge "${DOCKER_REMINDER_EVERY:-86400}" ] || return 0
+    printf '%s\n' "$now" > "$shown" 2>/dev/null || true
     echo "myai: setup is waiting on Docker ($(docker_gate_headline "$state")). $(docker_gate_remedy "$state")" >&2
   fi
 }

@@ -47,6 +47,20 @@ const PUBLIC_PREFIXES = [
   '/showcase',
   // The operator sign-in form — must be reachable without a session.
   '/operator-login',
+  // PWA install surface — iOS/Android fetch these without cookies when the
+  // operator adds the app to the home screen, so a login redirect here means
+  // no icon and no installable app. Static and secret-free. (The icon images
+  // themselves never reach middleware: see the matcher below.)
+  '/manifest.webmanifest',
+  '/sw.js',
+  '/offline.html',
+  // Splash screens + the PWA client script (public/pwa/*).
+  '/pwa',
+  // Search & social crawlers — must never 307 to /operator-login or /login.
+  '/robots.txt',
+  '/sitemap.xml',
+  '/opengraph-image',
+  '/a3f8c2e1904b7d6512e4f8a9c0b3d7e1.txt',
 ];
 
 /**

@@ -28,6 +28,16 @@
 #                                               # 'Enforce branch policy' (merge-gate.yml) only
 #                                               # applies when the base is main.
 #   ./scripts/local-ci.sh --trust-build        # skip running `build`, attest manual verification
+#
+# Monorepos: the Node gates (build, Lint/Type-check/Test, Audit) run in every
+# app found — root package.json (or its `workspaces`), else the Vercel Root
+# Directory, apps/*, packages/*. No package.json anywhere = FAIL, never a
+# vacuous pass (llm, 2026-11-27). LOCAL_CI_APP_DIRS="apps/web packages/x"
+# overrides discovery; LOCAL_CI_APP_DIRS=none declares a repo with no Node app.
+# Per-repo defaults live in config/local_ci_optout.txt (read when
+# LOCAL_CI_APP_DIRS is unset; LOCAL_CI_OPTOUT_FILE overrides the path):
+# `<repo> none` | `<repo> <app dir>…` | `<repo> cmd:<script …>` — cmd: runs the
+# repo's OWN gate once from the git root in place of the Node gates.
 #   ./scripts/local-ci.sh --dry-run --no-branch-policy
 #                                               # report 'Enforce branch policy' as skipped:
 #                                               # it checks a PR head NAME, not code, so a
@@ -64,8 +74,24 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# lib/ci_check_map.sh: beside this script, else the installed package
+# ($MYAI_ROOT, then `myai root`). A repo outside managed_repos.txt (never
+# refreshed by update_all.sh) can hold local-ci.sh without its lib
+# (azure-console, 2026-11-02); the package copy is the fleet's source of truth.
+_CI_MAP=""
+for _d in "$SCRIPT_DIR" "${MYAI_ROOT:+$MYAI_ROOT/scripts}" \
+          "$(command -v myai >/dev/null 2>&1 && myai root 2>/dev/null | sed 's|$|/scripts|')"; do
+  [ -n "$_d" ] && [ -f "$_d/lib/ci_check_map.sh" ] && { _CI_MAP="$_d/lib/ci_check_map.sh"; break; }
+done
+if [ -z "$_CI_MAP" ]; then
+  echo "local-ci: lib/ci_check_map.sh not found beside $SCRIPT_DIR or in the myai package." >&2
+  echo "  Fix: npm i -g ai-management (or set MYAI_ROOT), or run the package copy:" >&2
+  echo "       bash \"\$(myai root)/scripts/local-ci.sh\" --repo \"\$PWD\" --dry-run" >&2
+  exit 2
+fi
 # shellcheck source=lib/ci_check_map.sh
-. "$SCRIPT_DIR/lib/ci_check_map.sh"
+. "$_CI_MAP"
+unset _d
 
 # Runner mode — run the Node/tsc/vitest/coverage gates inside the warm
 # self-hosted gh-runner via `docker exec`, instead of an ad-hoc `docker run
@@ -124,7 +150,7 @@ CTR_MEMORY="${LOCAL_CI_MEMORY:-1500m}"
 CTR_CPUS="${LOCAL_CI_CPUS:-4}"
 CTR_LIMITS=(--memory="$CTR_MEMORY" --cpus="$CTR_CPUS")
 
-usage() { sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -268,6 +294,173 @@ if [ -z "$REPO_ROOT" ]; then
     || { echo "ERROR: not inside a git repo and no --repo given." >&2; exit 2; }
 fi
 cd "$REPO_ROOT"
+GIT_ROOT="$REPO_ROOT"   # REPO_ROOT is re-pointed at each app dir by run_per_app
+APP_SUBDIR=""           # app dir relative to GIT_ROOT ("" = the root itself)
+
+# ── Per-repo opt-out (config/local_ci_optout.txt, mail-eb587347) ─────────────
+# Read AFTER an explicit LOCAL_CI_APP_DIRS (env wins) and BEFORE discovery.
+# Key = origin URL basename (or owner/repo), else the git-root dir name;
+# matched case-insensitively. Values: `none` (no Node app → Node gates SKIP),
+# an app-dir list (→ LOCAL_CI_APP_DIRS), or `cmd:<script …>` (the repo's own
+# gate, run once from the git root; its rc stands in for every Node gate).
+LCI_OPTOUT_FILE="${LOCAL_CI_OPTOUT_FILE:-$SCRIPT_DIR/../config/local_ci_optout.txt}"
+LCI_OWN_GATE=""      # cmd: value, when the repo runs its own gate
+LCI_OWN_GATE_RC=""   # memo: that gate's rc (it runs once per local-ci run)
+LCI_OPTOUT_NOTE=""   # header line: what the opt-out file said for this repo
+lci_optout_lookup() { # lci_optout_lookup <file> <key>… → the value of the first matching row
+  local f="$1"; shift
+  [ -f "$f" ] || return 1
+  # keys travel space-joined: BSD awk rejects a newline inside a -v value.
+  awk -v keys="$(printf '%s ' "$@" | tr '[:upper:]' '[:lower:]')" '
+    BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) if (k[i] != "") want[k[i]] = 1 }
+    /^[[:space:]]*(#|$)/ { next }
+    { key = tolower($1)
+      if (key in want) { sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit } }
+  ' "$f"
+}
+if [ -z "${LOCAL_CI_APP_DIRS:-}" ]; then
+  _origin="$(git -C "$GIT_ROOT" remote get-url origin 2>/dev/null || true)"
+  _origin="${_origin%.git}"; _origin="${_origin%/}"
+  _okeys=("$(basename "$GIT_ROOT")")
+  if [ -n "$_origin" ]; then
+    _onwo="${_origin##*[:/]}"                       # repo
+    _oown="${_origin%/*}"; _oown="${_oown##*[:/]}"  # owner
+    _okeys=("$_onwo" "$_oown/$_onwo" "${_okeys[@]}")
+  fi
+  _oval="$(lci_optout_lookup "$LCI_OPTOUT_FILE" "${_okeys[@]}" || true)"
+  case "$_oval" in
+    "") ;;
+    none) LOCAL_CI_APP_DIRS=none; LCI_OPTOUT_NOTE="none (config/local_ci_optout.txt)" ;;
+    cmd:*)
+      LCI_OWN_GATE="${_oval#cmd:}"; LCI_OWN_GATE="${LCI_OWN_GATE# }"
+      if [ -n "$LCI_OWN_GATE" ]; then
+        LOCAL_CI_APP_DIRS=none; LCI_OPTOUT_NOTE="own gate: $LCI_OWN_GATE (config/local_ci_optout.txt)"
+      fi ;;
+    *) LOCAL_CI_APP_DIRS="$_oval"; LCI_OPTOUT_NOTE="app dirs: $_oval (config/local_ci_optout.txt)" ;;
+  esac
+  unset _origin _okeys _onwo _oown _oval
+fi
+
+# lci_own_gate — run the repo's own gate (cmd:) once from the git root; later
+# calls replay the cached rc. 0 = pass, anything else = FAIL.
+lci_own_gate() {
+  if [ -z "$LCI_OWN_GATE_RC" ]; then
+    echo "    ▶ own gate: $LCI_OWN_GATE  (in $GIT_ROOT)"
+    # set -e-safe: the rc travels through a file, the subshell runs errexit-off.
+    local rcf; rcf="$(mktemp -t lci-own-gate.XXXXXX)"
+    ( set +e; cd "$GIT_ROOT" || { echo 1 > "$rcf"; exit 0; }
+      bash -c "$LCI_OWN_GATE" </dev/null; echo "$?" > "$rcf" ) 2>&1 | sed 's/^/      │ /' || true
+    LCI_OWN_GATE_RC="$(cat "$rcf" 2>/dev/null)"; rm -f "$rcf"
+    [ -n "$LCI_OWN_GATE_RC" ] || LCI_OWN_GATE_RC=1
+  fi
+  if [ "$LCI_OWN_GATE_RC" = 0 ]; then
+    echo "    PASS — own gate ($LCI_OWN_GATE) rc 0"; return 0
+  fi
+  echo "    FAIL — own gate ($LCI_OWN_GATE) rc $LCI_OWN_GATE_RC"; return 1
+}
+
+# detect_app_dirs <root> — the Node app dirs the npm gates run in, relative to
+# <root> ("." = root), one per line. Empty output = no package.json anywhere,
+# which the gates turn into a FAIL. Order: LOCAL_CI_APP_DIRS override → root
+# package.json (its `workspaces` when the root has no gate scripts of its own)
+# → Vercel Root Directory (.vercel/project.json settings, or a vercel.json
+# beside a package.json) → apps/* and packages/*.
+detect_app_dirs() {
+  python3 - "$1" "${LOCAL_CI_APP_DIRS:-}" <<'PY'
+import glob, json, os, sys
+root, override = sys.argv[1], sys.argv[2].strip()
+GATES = ("lint", "typecheck", "type-check", "openapi:check", "build", "test")
+def pj(d):
+    try:
+        with open(os.path.join(root, d, "package.json")) as f:
+            return json.load(f)
+    except Exception:
+        return None
+def has_pj(d):
+    return os.path.isfile(os.path.join(root, d, "package.json"))
+out = []
+def add(d):
+    d = os.path.normpath(d)
+    if d not in out and has_pj(d):
+        out.append(d)
+if override:
+    if override != "none":
+        for d in override.split():
+            add(d)
+    print("\n".join(out)); sys.exit(0)
+top = pj(".")
+if top is not None or has_pj("."):
+    top = top or {}
+    ws = top.get("workspaces") or []
+    if isinstance(ws, dict):
+        ws = ws.get("packages") or []
+    if ws and not any(g in (top.get("scripts") or {}) for g in GATES):
+        for pat in ws:
+            for d in sorted(glob.glob(os.path.join(root, pat))):
+                if "node_modules" not in d.split(os.sep):
+                    add(os.path.relpath(d, root))
+    if not out:
+        out.append(".")
+    print("\n".join(out)); sys.exit(0)
+try:
+    with open(os.path.join(root, ".vercel", "project.json")) as f:
+        rd = (json.load(f).get("settings") or {}).get("rootDirectory")
+    if rd:
+        add(rd)
+except Exception:
+    pass
+for vj in sorted(glob.glob(os.path.join(root, "*", "vercel.json")) + glob.glob(os.path.join(root, "*", "*", "vercel.json"))):
+    rel = os.path.relpath(os.path.dirname(vj), root)
+    parts = rel.split(os.sep)
+    # never node_modules, the framework AI/ dir, hidden dirs, or git worktree
+    # checkouts (e.g. <app>.worktrees/<branch>) — those are copies, not apps
+    if not ({"node_modules", "AI", "worktrees"} & set(parts)) and not any(
+            x.startswith(".") or x.endswith(".worktrees") for x in parts):
+        add(rel)
+for pat in ("apps/*", "packages/*"):
+    for d in sorted(glob.glob(os.path.join(root, pat))):
+        add(os.path.relpath(d, root))
+print("\n".join(out))
+PY
+}
+APP_DIRS=()
+while IFS= read -r _d; do [ -n "$_d" ] && APP_DIRS+=("$_d"); done < <(detect_app_dirs "$GIT_ROOT")
+
+# run_per_app <fn> [args…] — run a package.json-bound check once per app dir
+# (REPO_ROOT + cwd re-pointed there; runner mode execs in the same subdir of
+# the staged checkout). rc: 0 = at least one app passed and none failed,
+# 2 = every app skipped, 1 = any app failed OR no app at all (never vacuous).
+run_per_app() {
+  if [ "${#APP_DIRS[@]}" -eq 0 ]; then
+    echo "  [${LCI_CTX:-node gates}] package.json-bound check"
+    if [ -n "$LCI_OWN_GATE" ]; then
+      lci_own_gate; return $?
+    fi
+    if [ "${LOCAL_CI_APP_DIRS:-}" = none ]; then
+      echo "    SKIP — ${LCI_OPTOUT_NOTE:-LOCAL_CI_APP_DIRS=none} (repo declares no Node app)"; return 2
+    fi
+    echo "    FAIL — no package.json at the root, in workspaces, the Vercel Root Directory, apps/* or packages/* — nothing was verified (refusing to pass vacuously; set LOCAL_CI_APP_DIRS to point at the app)"
+    return 1
+  fi
+  local d rc agg=2
+  for d in "${APP_DIRS[@]}"; do
+    if [ "$d" = . ]; then
+      REPO_ROOT="$GIT_ROOT"; APP_SUBDIR=""
+    else
+      REPO_ROOT="$GIT_ROOT/$d"; APP_SUBDIR="$d"
+      echo "    ── app: $d"
+    fi
+    rc=0
+    if cd "$REPO_ROOT"; then "$@" || rc=$?; else rc=1; fi
+    case "$rc" in
+      0) if [ "$agg" = 2 ]; then agg=0; fi ;;
+      2) ;;
+      *) agg=1 ;;
+    esac
+  done
+  REPO_ROOT="$GIT_ROOT"; APP_SUBDIR=""; cd "$GIT_ROOT"
+  return "$agg"
+}
 
 NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" \
   || { echo "ERROR: could not resolve owner/repo (no GitHub remote?)." >&2; exit 2; }
@@ -332,13 +525,22 @@ LCR_STAGED_DIR=""   # memo: the checkout is staged into the runner once per run
 lcr_stage_once() {
   [ -n "$LCR_STAGED_DIR" ] && return 0
   local d
-  d="$(lcr_stage "$REPO_ROOT" "$SHA" "${LCR_RUNNER_CONTAINER:-myai-gh-runner}")" || return 1
+  d="$(lcr_stage "$GIT_ROOT" "$SHA" "${LCR_RUNNER_CONTAINER:-myai-gh-runner}")" || return 1
   LCR_STAGED_DIR="$d"
 }
 
 echo "── local-ci ──────────────────────────────────────────────"
 echo "  repo   : $NWO"
 echo "  root   : $REPO_ROOT"
+if [ -n "$LCI_OWN_GATE" ]; then
+  echo "  apps   : NONE — $LCI_OPTOUT_NOTE"
+elif [ "${#APP_DIRS[@]}" -gt 0 ]; then
+  echo "  apps   : ${APP_DIRS[*]}${LCI_OPTOUT_NOTE:+  [$LCI_OPTOUT_NOTE]}"
+elif [ "${LOCAL_CI_APP_DIRS:-}" = none ]; then
+  echo "  apps   : NONE — ${LCI_OPTOUT_NOTE:-LOCAL_CI_APP_DIRS=none} (Node gates SKIP)"
+else
+  echo "  apps   : NONE — no package.json found (Node gates will FAIL)"
+fi
 echo "  branch : $BRANCH"
 echo "  sha    : $SHA"
 echo "  mode   : $([ "$DRY_RUN" = 1 ] && echo 'dry-run (no posting)' || echo 'post on pass')"
@@ -436,7 +638,7 @@ run_node() {
   # Docker mode: a throwaway node container with the repo mounted (unchanged).
   if [ "${LCR_MODE:-docker}" = runner ]; then
     lcr_stage_once || { echo "    runner staging failed"; return 3; }
-    lcr_exec "$LCR_STAGED_DIR" "$1" "$LCR_RUNNER_CONTAINER"
+    lcr_exec "$LCR_STAGED_DIR${APP_SUBDIR:+/$APP_SUBDIR}" "$1" "$LCR_RUNNER_CONTAINER"
     return
   fi
   command -v docker >/dev/null 2>&1 || { echo "    docker unavailable"; return 3; }
@@ -613,6 +815,7 @@ repo_supports_memory_mongo() {
   return 1
 }
 
+# shellcheck disable=SC2329  # reached via run_per_app → check_build
 repo_builder_is_alpine() {
   [ -f "$REPO_ROOT/Dockerfile" ] && grep -iqE '^FROM[[:space:]]+[^[:space:]]*alpine' "$REPO_ROOT/Dockerfile"
 }
@@ -696,7 +899,7 @@ check_build() {
   # Say which `npm run` steps the repo's own CI runs that this chain does not —
   # a green local-ci is only as wide as what it ran (connect #60: openapi:check).
   local unrun
-  unrun="$(python3 "$SCRIPT_DIR/lib/ci_workflow_steps.py" npm-runs "$REPO_ROOT" 2>/dev/null \
+  unrun="$(python3 "$SCRIPT_DIR/lib/ci_workflow_steps.py" npm-runs "$GIT_ROOT" 2>/dev/null \
     | grep -vxE 'lint|typecheck|openapi:check|build|test' | tr '\n' ' ' | sed 's/ $//')"
   [ -z "$unrun" ] || echo "    note — repo CI also runs (not run here): $unrun"
   # Assemble the script chain from whatever scripts the repo actually defines.
@@ -774,7 +977,7 @@ check_build() {
   if [ "${LCR_MODE:-docker}" = runner ] && [ -z "$dbctr" ]; then
     lcr_stage_once || { echo "    FAIL — runner staging failed"; return 1; }
     echo "    no builder stage; runner exec $LCR_RUNNER_CONTAINER (npm ci + devDeps): $steps"
-    if lcr_exec "$LCR_STAGED_DIR" "npm ci && $steps" "$LCR_RUNNER_CONTAINER"; then
+    if lcr_exec "$LCR_STAGED_DIR${APP_SUBDIR:+/$APP_SUBDIR}" "npm ci && $steps" "$LCR_RUNNER_CONTAINER"; then
       echo "    PASS — build chain green (runner)"; return 0
     fi
     echo "    FAIL — build chain failed (runner)"; return 1
@@ -798,6 +1001,7 @@ check_build() {
 # lib/ci_check_map.sh for the name→script mapping). Mirrors check_build's
 # builder-stage / ephemeral-image logic for a single npm script instead of the
 # whole lint+typecheck+build+test chain.
+# shellcheck disable=SC2329  # invoked indirectly via run_per_app
 check_npm_script() {
   local candidates="$1" ctx="$2" script="" c
   echo "  [$ctx] npm run <${candidates// /|}>"
@@ -858,7 +1062,7 @@ check_npm_script() {
   if [ "${LCR_MODE:-docker}" = runner ] && [ -z "$dbctr" ]; then
     lcr_stage_once || { echo "    FAIL — runner staging failed"; return 1; }
     echo "    no builder stage; runner exec $LCR_RUNNER_CONTAINER (npm ci + devDeps): ${mem_env}npm run $script"
-    if lcr_exec "$LCR_STAGED_DIR" "npm ci && ${mem_env}npm run $script" "$LCR_RUNNER_CONTAINER"; then
+    if lcr_exec "$LCR_STAGED_DIR${APP_SUBDIR:+/$APP_SUBDIR}" "npm ci && ${mem_env}npm run $script" "$LCR_RUNNER_CONTAINER"; then
       echo "    PASS — npm run $script green (runner)"; return 0
     fi
     echo "    FAIL — npm run $script failed (runner)"; return 1
@@ -877,6 +1081,7 @@ check_npm_script() {
   echo "    FAIL — npm run $script failed (ephemeral)"; return 1
 }
 
+# shellcheck disable=SC2329  # invoked indirectly via run_per_app
 check_audit_generic() {
   echo "  [Audit] npm audit"
   if [ -f package-lock.json ]; then
@@ -897,6 +1102,8 @@ check_audit_generic() {
 # — the normal ship-blocking path; this call is the billing-outage fallback).
 check_tenant_scoping() {
   local rc=0 out=""
+  [ -f "$SCRIPT_DIR/check_tenant_scoping.sh" ] \
+    || { echo "  SKIP: check_tenant_scoping.sh not present"; return 2; }
   out="$("$SCRIPT_DIR/check_tenant_scoping.sh" --repo "$REPO_ROOT" 2>&1)" || rc=$?
   printf '%s\n' "$out" | sed 's/^/  /'
   return "$rc"
@@ -1172,6 +1379,7 @@ apply_rc() {
 HAS_READY=0
 
 for ctx in "${CONTEXTS[@]}"; do
+  LCI_CTX="$ctx"
   case "$ctx" in
     "Ready to Merge") HAS_READY=1; continue ;;
     "Enforce branch policy")
@@ -1195,7 +1403,9 @@ for ctx in "${CONTEXTS[@]}"; do
       # the same class of bug as the tenant gate above (PR #256). Invisible
       # at the master (it HAS package.json → build returns 0) but it killed
       # local-ci on any repo whose build SKIPs. Caught by fleet_smoke.sh.
-      rc=0; check_build || rc=$?
+      # --trust-build attests the whole build without running it (no app dir needed).
+      if [ "$TRUST_BUILD" = 1 ]; then rc=0; check_build || rc=$?
+      else rc=0; run_per_app check_build || rc=$?; fi
       apply_rc "$ctx" "$rc" ;;
     *)
       # Non-standard context name (e.g. agentFlow's "Lint"/"Type-check"/
@@ -1204,10 +1414,10 @@ for ctx in "${CONTEXTS[@]}"; do
       # for every check whose name isn't one of this repo's own.
       script="$(ci_map_npm_scripts "$ctx")"
       if [ -n "$script" ]; then
-        rc=0; check_npm_script "$script" "$ctx" || rc=$?
+        rc=0; run_per_app check_npm_script "$script" "$ctx" || rc=$?
         apply_rc "$ctx" "$rc"
       elif ci_map_audit "$ctx"; then
-        rc=0; check_audit_generic || rc=$?
+        rc=0; run_per_app check_audit_generic || rc=$?
         apply_rc "$ctx" "$rc"
       else
         echo "  [$ctx] no local runner mapped — SKIP (will not post)"; set_result "$ctx" skip

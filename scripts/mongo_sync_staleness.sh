@@ -31,13 +31,17 @@
 # Library mode (unit tests): MONGO_SYNC_STALENESS_LIB_ONLY=1 sources the pure
 # helpers only (parse_iso8601_epoch / is_stale / format_alert) and runs
 # nothing — no filesystem, no network.
+# shellcheck source=/dev/null
+command -v myai_state_home >/dev/null 2>&1 \
+  || { [ -f "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh" ] && . "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/lib/myai_home.sh"; } \
+  || myai_state_home() { local h="${MYAI_HOME:-}"; { [ -n "$h" ] && [ -f "$h/scripts/lib/brain.sh" ] && [ -d "$h/runtime" ]; } && h=""; printf '%s\n' "${h:-$HOME/.myai}"; }
 set +e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SYNC_LOG="${MONGO_SYNC_LOG:-$REPO_ROOT/state/.mongo_sync_last}"
 STALE_MINUTES="${MONGO_SYNC_STALE_MINUTES:-150}"
 GATEWAY_MCP="${GATEWAY_MCP:-http://localhost:3100/mcp}"
-MYAI_HOME="${MYAI_HOME:-$HOME/.myai}"
+MYAI_HOME="$(myai_state_home)"
 STATE_FILE="${MONGO_SYNC_STALENESS_STATE:-$MYAI_HOME/mongo-sync-staleness.state}"
 
 . "$SCRIPT_DIR/lib/gateway.sh" 2>/dev/null || GATEWAY_LOCAL_TOKEN="${GATEWAY_LOCAL_TOKEN:-myai-local-bridge-dev}"
